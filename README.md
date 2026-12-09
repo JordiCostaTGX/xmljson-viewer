@@ -66,9 +66,12 @@ Every process appends to the shared `startup.log` file in
 `%LOCALAPPDATA%\xmljson-viewer\logs` on Windows; each line carries the
 process ID, so entries from several windows can be told apart. When the log
 grows beyond 1 MiB it is renamed to `startup.old.log` on the next launch.
-If that directory is
-unavailable, the application uses `xmljson-viewer/logs` inside the system
-temporary directory (also the default on Linux and macOS).
+If that directory is unavailable on Windows, and always on macOS, the
+application uses `xmljson-viewer/logs` inside the per-user temporary
+directory. On Linux the log goes to `$XDG_STATE_HOME/xmljson-viewer/logs`
+(or `~/.local/state/xmljson-viewer/logs`), falling back to
+`$XDG_RUNTIME_DIR/xmljson-viewer/logs`; the shared `/tmp` is never used.
+On Linux and macOS the log directory is created readable only by its owner.
 
 The log records the application version, OS, architecture, process ID and
 startup stages, including single-instance communication, graphics/window
