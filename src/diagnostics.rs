@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -50,7 +51,7 @@ struct StartupLog {
 
 impl StartupLog {
     fn create(directory: &Path) -> io::Result<Self> {
-        fs::create_dir_all(directory)?;
+        create_private_directory(directory)?;
         let path = directory.join("startup.log");
         // Several windows share the log, so it is only rotated when it grows large.
         if fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES) {
@@ -85,6 +86,41 @@ impl StartupLog {
             write_line(&mut file, message);
         }
     }
+}
+
+fn create_private_directory(directory: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(directory)
+}
+
+/// Candidate log directories, most preferred first.
+fn log_directories(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let absolute = |name: &str| {
+        var(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let bases = if cfg!(target_os = "windows") {
+        // Preserve the Windows data directory, with its per-user temp directory as fallback.
+        vec![absolute("LOCALAPPDATA"), Some(std::env::temp_dir())]
+    } else if cfg!(target_os = "macos") {
+        vec![Some(std::env::temp_dir())]
+    } else {
+        // /tmp is shared by every user, so another account could plant symlinks there.
+        vec![
+            absolute("XDG_STATE_HOME"),
+            absolute("HOME").map(|home| home.join(".local").join("state")),
+            absolute("XDG_RUNTIME_DIR"),
+        ]
+    };
+    bases
+        .into_iter()
+        .flatten()
+        .map(|base| base.join("xmljson-viewer").join("logs"))
+        .collect()
 }
 
 fn write_line(file: &mut File, message: &str) {
@@ -147,12 +183,17 @@ fn install_native_crash_handler() {
 }
 
 pub fn initialize() {
-    let temporary = std::env::temp_dir().join("xmljson-viewer").join("logs");
-    let preferred = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|path| path.join("xmljson-viewer").join("logs"))
-        .unwrap_or_else(|| temporary.clone());
-    match StartupLog::create(&preferred).or_else(|_| StartupLog::create(&temporary)) {
+    let mut created = Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no private log directory is available",
+    ));
+    for directory in log_directories(|name| std::env::var_os(name)) {
+        created = StartupLog::create(&directory);
+        if created.is_ok() {
+            break;
+        }
+    }
+    match created {
         Ok(log) => {
             let _ = LOG.set(log);
         }
@@ -309,6 +350,56 @@ mod tests {
         ));
         let log = StartupLog::create(&directory).unwrap();
         assert!(StartupLog::create(&log.path.join("logs")).is_err());
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn linux_logs_never_fall_back_to_the_shared_temporary_directory() {
+        fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+            let vars: Vec<(String, OsString)> = vars
+                .iter()
+                .map(|(name, value)| (name.to_string(), OsString::from(value)))
+                .collect();
+            move |name| {
+                vars.iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone())
+            }
+        }
+        assert_eq!(
+            log_directories(lookup(&[
+                ("HOME", "/home/ana"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ])),
+            [
+                PathBuf::from("/home/ana/.local/state/xmljson-viewer/logs"),
+                PathBuf::from("/run/user/1000/xmljson-viewer/logs"),
+            ]
+        );
+        assert_eq!(
+            log_directories(lookup(&[
+                ("XDG_STATE_HOME", "/state"),
+                ("HOME", "/home/ana")
+            ]))[0],
+            PathBuf::from("/state/xmljson-viewer/logs")
+        );
+        assert!(log_directories(lookup(&[("XDG_STATE_HOME", "relative")])).is_empty());
+        assert!(log_directories(lookup(&[])).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_directory_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "xmljson-viewer-diagnostics-private-test-{}",
+            std::process::id()
+        ));
+        let log = StartupLog::create(&directory.join("logs")).unwrap();
+        let mode = fs::metadata(&log.directory).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
         drop(log);
         fs::remove_dir_all(directory).unwrap();
     }
