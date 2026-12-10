@@ -125,6 +125,27 @@ SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
 
 - Independent tabs, undo/redo, line numbers, syntax colors (JSON and XML),
   cursor position, and a resizable tree panel whose width is remembered.
+  Middle-click a tab's name to close it, like **Close tab** (a tab with
+  unsaved edits asks first).
+- Hover over a main-menu command or a bottom-bar button for a description and
+  its keyboard shortcut (Ctrl on Windows/Linux, Cmd on macOS). Commands
+  without a shortcut say so; search-field-only shortcuts include that context.
+- Code folding, as in VS Code: JSON objects and arrays and XML elements,
+  comments and CDATA that span several lines show an arrow in the gutter
+  (the arrow of a folded block is always visible; the others appear when the
+  pointer is over the gutter). Clicking it folds the block into its first
+  line followed by a `…` marker; clicking the arrow or the marker unfolds it.
+  **Edit › Fold / Unfold / Fold all / Unfold all** (also in the editor's
+  context menu) work on the block around the caret. Searching, selecting a
+  tree item and moving the caret into hidden text unfold what hides it.
+  Blocks are found by the same pause-then-analyze pass as the tree, so after
+  an edit they follow their lines at once and are refreshed shortly after.
+  Folds are not saved with the file.
+- Autoscroll: middle-click in the editor or the tree and move the pointer
+  away from the marker; the farther it is, the faster the view scrolls
+  (vertically and, in the editor, horizontally). Click again or press
+  `Escape` to stop. Holding the middle button while dragging also works and
+  stops when it is released.
 - Several windows: **File › New window**, or right-click a saved tab and
   choose **Move to new window**, to compare documents side by side
   (for example with Win+← / Win+→).
@@ -171,23 +192,97 @@ SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
   the original in the background. Edits made after a save starts remain
   marked as unsaved.
 
-| Shortcut                          | Action                                       |
-| --------------------------------- | -------------------------------------------- |
-| Ctrl+T / Ctrl+W                   | New tab / close tab                          |
-| Ctrl+Shift+N                      | New window                                   |
-| Ctrl+O                            | Open                                         |
-| Ctrl+S / Ctrl+Shift+S             | Save / Save as                               |
-| Ctrl+I                            | Format document                              |
-| Ctrl+E                            | Select element and reveal its tree path      |
-| Ctrl+L                            | Locate, select, and expand the cursor's node |
-| Ctrl+F / Escape                   | Show / close search                          |
-| Ctrl+H (Cmd+Option+F on macOS)    | Show replace                                 |
-| Enter in search, F3 / Shift+F3    | Next / previous match                        |
-| Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V | Select all / copy / cut / paste              |
-| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | Undo / redo                                  |
-| Ctrl+Q                            | Quit                                         |
+## Keyboard and mouse shortcuts
 
-On macOS, Cmd replaces Ctrl.
+On macOS, Cmd replaces Ctrl except where noted. In the application's
+confirmation and ZIP-selection dialogs, `Escape` or a click outside the
+dialog cancels it.
+
+**Files, tabs and windows**
+
+| Shortcut                                    | Action                                           |
+| ------------------------------------------- | ------------------------------------------------ |
+| Ctrl+T                                      | New tab                                          |
+| Ctrl+W                                      | Close tab (asks first if it has unsaved edits)   |
+| Ctrl+Shift+N                                | New window                                       |
+| Ctrl+O                                      | Open                                             |
+| Ctrl+S / Ctrl+Shift+S                       | Save / Save as                                   |
+| Ctrl+Q                                      | Quit                                             |
+| Ctrl+Plus (or Ctrl+=) / Ctrl+Minus / Ctrl+0 | Zoom in / zoom out / reset zoom (not remembered) |
+
+**Document and tree**
+
+| Shortcut                    | Action                                                    |
+| --------------------------- | --------------------------------------------------------- |
+| Ctrl+I                      | Format document                                           |
+| Ctrl+E                      | Select the element at the cursor and reveal its tree path |
+| Ctrl+L                      | Locate, select, and expand the cursor's node              |
+| Ctrl+Shift+[ / Ctrl+Shift+] | Fold / unfold the block at the caret                      |
+
+**Fold all / Unfold all** are available in **Edit** and the editor's
+context menu; they have no dedicated keyboard shortcut.
+
+**Search and replace**
+
+| Shortcut                                            | Action                                          |
+| --------------------------------------------------- | ----------------------------------------------- |
+| Ctrl+F                                              | Show search and focus its box (again: close it) |
+| Ctrl+H or Ctrl+Alt+F (Cmd+Option+F on macOS)         | Show search and replace (again: close them)     |
+| Enter in the search box, F3                         | Next match                                      |
+| Shift+F3                                            | Previous match                                  |
+| Enter in the replace box                            | Replace (same as the **Replace** button)        |
+| Escape                                              | Close search                                    |
+
+While the search or replace box has focus, Ctrl+A, Ctrl+Z and Ctrl+Y act on
+that box, and the fold shortcuts do nothing.
+
+**Editor**
+
+| Shortcut                                                 | Action                                                                       |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V                        | Select all / copy / cut / paste                                              |
+| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y)                        | Undo / redo                                                                  |
+| Arrow keys                                               | Move the caret (with a selection, ← / → go to its start / end)               |
+| Ctrl+← / Ctrl+→ (also Alt; Option on macOS)              | Move by word                                                                 |
+| Home / End                                               | Start / end of the line                                                      |
+| Ctrl+Home / Ctrl+End                                     | Start / end of the document                                                  |
+| Page Up / Page Down                                      | Move one page                                                                |
+| Shift + any of the moves above                           | Extend the selection                                                         |
+| Backspace / Delete                                       | Delete the previous / next character, or the selection                       |
+| Ctrl+Backspace / Ctrl+Delete (also Alt; Option on macOS) | Delete the previous / next word                                              |
+| Enter                                                    | New line that keeps the current indentation and the line's CRLF or LF ending |
+| Tab                                                      | Insert two spaces                                                            |
+
+For word movement and deletion, Ctrl remains Ctrl on macOS; Option also
+works. Unlike those actions, document start/end uses Cmd+Home / Cmd+End.
+
+**Tree** (after clicking a row)
+
+| Shortcut | Action                                |
+| -------- | ------------------------------------- |
+| ↑ / ↓    | Previous / next row                   |
+| →        | Expand the row                        |
+| ←        | Collapse the row, or go to its parent |
+| Enter    | Expand or collapse the row            |
+
+**Mouse**
+
+| Gesture                                    | Action                                                  |
+| ------------------------------------------ | ------------------------------------------------------- |
+| Middle-click a tab's name                  | Close it (asks first if it has unsaved edits)           |
+| Right-click a tab                          | Tab menu (**Move to new window**)                       |
+| Middle-click in the editor or the tree     | Autoscroll; click again or press `Escape` to stop       |
+| Middle-drag in the editor or the tree      | Autoscroll until the button is released                 |
+| Click a gutter arrow or a `…` marker       | Fold / unfold that block                                |
+| Double-click / triple-click in the editor  | Select the word / the line                              |
+| Shift+click in the editor                  | Extend the selection to the click                       |
+| Right-click in the editor                  | Undo, clipboard and folding commands                    |
+| Right-click a JSON string or XML text node | **Open as XML** / **Open as JSON** (embedded documents) |
+| Click a tree row                           | Select its source text and expand or collapse it        |
+| Click a tree row's arrow                   | Expand or collapse it only                              |
+
+Some keyboard layouts cannot type `[` or `]` with Shift; the gutter arrows
+and the **Edit** menu work on every layout.
 
 ## Large documents and limitations
 
@@ -204,6 +299,10 @@ windows around the viewport, so extremely long single-line JSON can be
 opened, scrolled and edited without reformatting it or hiding any text.
 XML highlighting carries its lexer state across lines (comments, CDATA,
 multi-line tags) and recomputes it only from the edited line onwards.
+Folding works on rows: folded lines are skipped, not drawn, and the
+foldable blocks come from a lightweight scan of the same snapshot that the
+worker analyzes (it is tolerant, so it also finds blocks in text that does
+not parse yet).
 
 The tree creates rows on demand. Branches with more than **512 children**
 are grouped into expandable blocks. Selection shortcuts open the relevant
@@ -286,8 +385,9 @@ cargo clippy --locked --all-targets -- -D warnings
 The tests need no display. Besides the parser, lexer and editor unit
 tests, they drive the application logic headlessly: tabs, Unicode source
 ranges, lazy groups, search, coalescing 100 edits into one parse, Decode,
-undo/redo, safe saving, close confirmation, and rendering complete frames
-of a large XML document with a long line.
+undo/redo, safe saving, close confirmation, folding, middle-click on tabs and
+autoscroll, and rendering complete frames of a large XML document with a long
+line.
 
 ## Reproducible measurements
 

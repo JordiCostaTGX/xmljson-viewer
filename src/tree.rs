@@ -1,11 +1,12 @@
 use crate::{
+    autoscroll::AutoScroll,
     document::{Document, Kind, LabelStyle},
     theme::Palette,
     tree_style,
 };
 use eframe::egui::{
     Color32, EventFilter, FontId, Id, Key, Modifiers, Rect, ScrollArea, Sense, Shape, Stroke, Ui,
-    pos2, vec2,
+    pos2, style::ScrollAnimation, vec2,
 };
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
@@ -37,6 +38,9 @@ pub struct Tree {
     pub selected: Option<RowKey>,
     scroll_to: Option<usize>,
     keep_visible: Option<usize>,
+    autoscroll: AutoScroll,
+    /// The last press stopped the autoscroll, so its release must not click a row.
+    press_blocked: bool,
 }
 
 fn ids(document: &Document, parent: Option<usize>) -> &[usize] {
@@ -302,8 +306,24 @@ impl Tree {
             area = area.vertical_scroll_offset(offset.max(0.0));
         }
         let enabled = ui.is_enabled();
+        let bounds = ui.available_rect_before_wrap();
+        let scrolling = self.autoscroll.update(
+            ui.ctx(),
+            ui.layer_id(),
+            bounds,
+            [false, self.rows.len() as f32 * row_height > bounds.height()],
+        );
+        if scrolling.swallowed_click {
+            self.press_blocked = true;
+        } else if ui.input(|input| input.pointer.primary_pressed()) {
+            self.press_blocked = false;
+        }
+        let blocked = self.press_blocked;
         let mut toggled = None;
         let output = area.show_rows(ui, row_height, self.rows.len(), |ui, range| {
+            if scrolling.offset.y != 0.0 {
+                ui.scroll_with_delta_animation(-scrolling.offset, ScrollAnimation::none());
+            }
             for index in range {
                 let row = Row {
                     key: self.rows[index].key,
@@ -383,7 +403,7 @@ impl Tree {
                         }
                     });
                 }
-                if response.clicked() {
+                if response.clicked() && !blocked {
                     ui.ctx().memory_mut(|memory| memory.request_focus(id));
                     let on_arrow = response
                         .interact_pointer_pos()
@@ -407,6 +427,7 @@ impl Tree {
             if ui
                 .interact(empty, id.with("empty"), Sense::click())
                 .clicked()
+                && !blocked
             {
                 ui.ctx().memory_mut(|memory| memory.request_focus(id));
                 if let Some(node) = self.select_row(self.rows.len() - 1) {
