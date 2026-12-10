@@ -1,18 +1,26 @@
 use crate::{
+    autoscroll::AutoScroll,
     document::Kind,
+    fold::Region,
     syntax::{self, State},
     theme::{self, Palette},
 };
 use eframe::egui::{
     self, Align, Align2, Button, Color32, Context, CursorIcon, Event, EventFilter, FontId, Galley,
-    Id, ImeEvent, Key, KeyboardShortcut, Modifiers, Rect, ScrollArea, Sense, Ui, ViewportCommand,
+    Id, ImeEvent, Key, KeyboardShortcut, Modifiers, PointerButton, Pos2, Rect, ScrollArea, Sense,
+    Shape, Stroke, Ui, ViewportCommand,
     epaint::TextOptions,
     pos2,
+    style::ScrollAnimation,
     text::{CCursor, LayoutJob, TextFormat},
     vec2,
 };
 use ropey::Rope;
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    sync::Arc,
+};
 
 /// Lines longer than this are laid out in horizontal windows around the viewport.
 const LONG_LINE: usize = 4096;
@@ -64,6 +72,73 @@ enum MenuAction {
     Paste,
     Delete,
     SelectAll,
+    Fold,
+    Unfold,
+    FoldAll,
+    UnfoldAll,
+}
+
+/// A run of consecutive lines hidden by folded regions.
+#[derive(Clone, Copy)]
+struct Hidden {
+    first: usize,
+    last: usize,
+    /// Hidden lines in the runs before this one.
+    before: usize,
+}
+
+impl Hidden {
+    fn len(&self) -> usize {
+        self.last - self.first + 1
+    }
+}
+
+/// Screen measurements shared by the drawing and the mouse handling.
+struct Geometry {
+    origin: Pos2,
+    left: f32,
+    row_height: f32,
+    char_width: f32,
+    gutter: f32,
+    text_left: f32,
+    column: usize,
+}
+
+impl Geometry {
+    /// The column of the gutter that holds the fold arrows.
+    fn arrows(&self) -> Range<f32> {
+        self.left + self.gutter - 2.0 * self.char_width..self.left + self.gutter
+    }
+}
+
+/// A chevron pointing right for a folded line and down for an unfolded one.
+fn arrow(center: Pos2, folded: bool, color: Color32) -> Shape {
+    let (long, short) = (3.0, 1.8);
+    let points = if folded {
+        vec![
+            pos2(center.x - short, center.y - long),
+            pos2(center.x + short, center.y),
+            pos2(center.x - short, center.y + long),
+        ]
+    } else {
+        vec![
+            pos2(center.x - long, center.y - short),
+            pos2(center.x, center.y + short),
+            pos2(center.x + long, center.y - short),
+        ]
+    };
+    Shape::line(points, Stroke::new(1.5, color))
+}
+
+/// The marker drawn after the text of a folded line.
+fn chip_rect(layout: &LineLayout, geometry: &Geometry, y: f32) -> Rect {
+    let x = geometry.text_left
+        + Editor::x_of(layout, layout.len, geometry.char_width)
+        + geometry.char_width;
+    Rect::from_min_size(
+        pos2(x, y + 2.0),
+        vec2(geometry.char_width * 3.5, geometry.row_height - 4.0),
+    )
 }
 
 #[derive(Clone)]
@@ -97,6 +172,16 @@ pub struct Editor {
     matches: Vec<Range<usize>>,
     matches_version: u64,
     page_rows: usize,
+    /// Blocks that can be folded, sorted by their first line.
+    folds: Vec<Region>,
+    /// Folded blocks by first line; the lines between their first and last line are hidden.
+    collapsed: BTreeMap<usize, usize>,
+    hidden: Vec<Hidden>,
+    hidden_lines: usize,
+    /// The last press toggled a fold or stopped the autoscroll, so the rest of that gesture
+    /// must not move the caret.
+    press_blocked: bool,
+    autoscroll: AutoScroll,
     palette: &'static Palette,
     atlas: Option<AtlasState>,
 }
@@ -123,6 +208,12 @@ impl Default for Editor {
             matches: vec![],
             matches_version: u64::MAX,
             page_rows: 20,
+            folds: vec![],
+            collapsed: BTreeMap::new(),
+            hidden: vec![],
+            hidden_lines: 0,
+            press_blocked: false,
+            autoscroll: AutoScroll::default(),
             palette: &theme::DARK,
             atlas: None,
         }
@@ -212,6 +303,9 @@ impl Editor {
         self.anchor = 0;
         self.column = None;
         self.sealed = true;
+        self.folds.clear();
+        self.collapsed.clear();
+        self.rebuild_hidden();
         self.changed(0);
         self.max_columns = (0..self.rope.len_lines())
             .map(|line| self.line_len(line))
@@ -229,6 +323,8 @@ impl Editor {
         self.cursor = end.min(len);
         self.column = None;
         self.sealed = true;
+        self.unhide(self.anchor);
+        self.unhide(self.cursor);
         self.scroll = Some(Scroll {
             position: self.anchor,
             center: true,
@@ -323,6 +419,10 @@ impl Editor {
         let Some(first) = self.matches.first().cloned() else {
             return 0;
         };
+        // Matches may sit in folded lines and change the line structure; the worker finds the
+        // blocks again once the edit is analysed.
+        self.folds.clear();
+        self.unfold_all();
         let before = (self.anchor, self.cursor);
         let matches = std::mem::take(&mut self.matches);
         // Back to front, so the stored start offsets stay valid for undo and redo.
@@ -421,10 +521,14 @@ impl Editor {
         let len = self.len_chars();
         let start = start.min(len);
         let end = end.clamp(start, len);
+        let (first_line, last_line) = (self.rope.char_to_line(start), self.rope.char_to_line(end));
+        let lines_before = self.rope.len_lines();
         let removed = self.rope.slice(start..end).to_string();
         self.rope.remove(start..end);
         self.rope.insert(start, text);
         self.changed(start);
+        let delta = self.rope.len_lines() as isize - lines_before as isize;
+        self.shift_folds(first_line, last_line, delta);
         let first = self.rope.char_to_line(start);
         let last = self.rope.char_to_line(start + text.chars().count());
         for line in first..=last {
@@ -478,10 +582,246 @@ impl Editor {
     }
 
     fn reveal(&mut self) {
+        self.unhide(self.cursor);
         self.scroll = Some(Scroll {
             position: self.cursor,
             center: false,
         });
+    }
+
+    /// Unfolds the blocks that hide the line of a position.
+    fn unhide(&mut self, at: usize) {
+        let line = self.rope.char_to_line(at.min(self.len_chars()));
+        if self.hiding(line).is_some() {
+            self.collapsed
+                .retain(|&start, &mut end| !(start < line && line < end));
+            self.rebuild_hidden();
+        }
+    }
+
+    fn hiding(&self, line: usize) -> Option<Hidden> {
+        let index = self.hidden.partition_point(|run| run.first <= line);
+        index
+            .checked_sub(1)
+            .map(|index| self.hidden[index])
+            .filter(|run| line <= run.last)
+    }
+
+    /// Lines that are not hidden by a fold; each one is drawn in its own row.
+    fn rows(&self) -> usize {
+        self.rope.len_lines() - self.hidden_lines
+    }
+
+    /// The row of a line; hidden lines share the row of the line that folds them.
+    fn row_of(&self, line: usize) -> usize {
+        let index = self.hidden.partition_point(|run| run.first <= line);
+        match index.checked_sub(1).map(|index| self.hidden[index]) {
+            None => line,
+            Some(run) if line <= run.last => run.first - 1 - run.before,
+            Some(run) => line - run.before - run.len(),
+        }
+    }
+
+    fn line_of(&self, row: usize) -> usize {
+        let index = self
+            .hidden
+            .partition_point(|run| run.first - run.before <= row);
+        match index.checked_sub(1).map(|index| self.hidden[index]) {
+            None => row,
+            Some(run) => row + run.before + run.len(),
+        }
+    }
+
+    fn rebuild_hidden(&mut self) {
+        let lines = self.rope.len_lines();
+        self.collapsed
+            .retain(|&start, &mut end| start + 2 <= end && end < lines);
+        let mut runs: Vec<(usize, usize)> = vec![];
+        for (&start, &end) in &self.collapsed {
+            let (first, last) = (start + 1, end - 1);
+            match runs.last_mut() {
+                Some(run) if first <= run.1 + 1 => run.1 = run.1.max(last),
+                _ => runs.push((first, last)),
+            }
+        }
+        let mut before = 0;
+        self.hidden = runs
+            .into_iter()
+            .map(|(first, last)| {
+                let run = Hidden {
+                    first,
+                    last,
+                    before,
+                };
+                before += run.len();
+                run
+            })
+            .collect();
+        self.hidden_lines = before;
+    }
+
+    /// Keeps the blocks that an edit of lines `first..=last` left intact, moving them by the
+    /// number of lines it added; the others are found again when the edit is analysed.
+    fn shift_folds(&mut self, first: usize, last: usize, delta: isize) {
+        if delta == 0 && first == last {
+            return;
+        }
+        let shift = |region: Region| -> Option<Region> {
+            if region.end < first {
+                Some(region)
+            } else if region.start > last {
+                Some(Region {
+                    start: region.start.checked_add_signed(delta)?,
+                    end: region.end.checked_add_signed(delta)?,
+                })
+            } else if region.start < first && last < region.end {
+                let end = region.end.checked_add_signed(delta)?;
+                (end >= region.start + 2).then_some(Region { end, ..region })
+            } else {
+                None
+            }
+        };
+        self.folds = std::mem::take(&mut self.folds)
+            .into_iter()
+            .filter_map(shift)
+            .collect();
+        self.collapsed = std::mem::take(&mut self.collapsed)
+            .into_iter()
+            .filter_map(|(start, end)| shift(Region { start, end }))
+            .map(|region| (region.start, region.end))
+            .collect();
+        self.rebuild_hidden();
+    }
+
+    /// Installs the foldable blocks of the current text, keeping the folded ones that remain.
+    pub fn set_folds(&mut self, folds: Vec<Region>) {
+        let lines = self.rope.len_lines();
+        self.folds = folds
+            .into_iter()
+            .filter(|region| region.end < lines)
+            .collect();
+        let folds = &self.folds;
+        self.collapsed.retain(|&start, &mut end| {
+            folds
+                .binary_search_by_key(&start, |region| region.start)
+                .is_ok_and(|index| folds[index].end == end)
+        });
+        self.rebuild_hidden();
+    }
+
+    fn fold_at(&self, line: usize) -> Option<Region> {
+        self.folds
+            .binary_search_by_key(&line, |region| region.start)
+            .ok()
+            .map(|index| self.folds[index])
+    }
+
+    /// The innermost unfolded block that contains the cursor line.
+    fn foldable(&self) -> Option<Region> {
+        let (line, _) = self.line_column();
+        let upto = self.folds.partition_point(|region| region.start <= line);
+        self.folds[..upto]
+            .iter()
+            .rev()
+            .find(|region| line <= region.end && !self.collapsed.contains_key(&region.start))
+            .copied()
+    }
+
+    /// The folded block that starts on the cursor line, or else the innermost one around it.
+    fn unfoldable(&self) -> Option<usize> {
+        let (line, _) = self.line_column();
+        self.collapsed
+            .range(..=line)
+            .rev()
+            .find(|&(_, &end)| line <= end)
+            .map(|(&start, _)| start)
+    }
+
+    pub fn can_fold(&self) -> bool {
+        self.foldable().is_some()
+    }
+
+    pub fn can_unfold(&self) -> bool {
+        self.unfoldable().is_some()
+    }
+
+    pub fn can_fold_all(&self) -> bool {
+        self.collapsed.len() < self.folds.len()
+    }
+
+    pub fn can_unfold_all(&self) -> bool {
+        !self.collapsed.is_empty()
+    }
+
+    pub fn fold(&mut self) {
+        if let Some(region) = self.foldable() {
+            self.collapse(region);
+        }
+    }
+
+    pub fn unfold(&mut self) {
+        if let Some(start) = self.unfoldable() {
+            self.collapsed.remove(&start);
+            self.rebuild_hidden();
+        }
+    }
+
+    pub fn fold_all(&mut self) {
+        self.collapsed = self
+            .folds
+            .iter()
+            .map(|region| (region.start, region.end))
+            .collect();
+        self.rebuild_hidden();
+        self.surface();
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.collapsed.clear();
+        self.rebuild_hidden();
+    }
+
+    fn collapse(&mut self, region: Region) {
+        self.collapsed.insert(region.start, region.end);
+        self.rebuild_hidden();
+        self.surface();
+    }
+
+    /// Folds an unfolded block or unfolds a folded one; returns whether the line starts a block.
+    fn toggle_fold(&mut self, line: usize) -> bool {
+        if self.collapsed.remove(&line).is_some() {
+            self.rebuild_hidden();
+            return true;
+        }
+        let Some(region) = self.fold_at(line) else {
+            return false;
+        };
+        self.collapse(region);
+        true
+    }
+
+    /// Moves the caret and the selection start out of folded lines to the end of the fold line.
+    fn surface(&mut self) {
+        let visible = |editor: &Self, at: usize| {
+            let line = editor.rope.char_to_line(at);
+            match editor.hiding(line) {
+                Some(run) => {
+                    let header = run.first - 1;
+                    editor.rope.line_to_char(header) + editor.line_len(header)
+                }
+                None => at,
+            }
+        };
+        let (anchor, cursor) = (visible(self, self.anchor), visible(self, self.cursor));
+        if (anchor, cursor) != (self.anchor, self.cursor) {
+            self.anchor = anchor;
+            self.cursor = cursor;
+            self.column = None;
+            self.scroll = Some(Scroll {
+                position: cursor,
+                center: false,
+            });
+        }
     }
 
     fn move_to(&mut self, position: usize, extend: bool) {
@@ -570,8 +910,9 @@ impl Editor {
     fn vertical(&mut self, delta: isize, extend: bool) {
         let (line, column) = self.line_column();
         let column = self.column.unwrap_or(column);
-        let last = self.rope.len_lines().saturating_sub(1) as isize;
-        let target = (line as isize + delta).clamp(0, last) as usize;
+        let last = self.rows().saturating_sub(1) as isize;
+        let row = (self.row_of(line) as isize + delta).clamp(0, last) as usize;
+        let target = self.line_of(row);
         let position = self.rope.line_to_char(target) + column.min(self.line_len(target));
         self.move_to(position, extend);
         self.column = Some(column);
@@ -847,14 +1188,22 @@ impl Editor {
         }
         self.ensure_matches();
         let lines = self.rope.len_lines();
-        let gutter = (digits(lines).max(3) as f32 + 2.0) * char_width;
+        let rows = self.rows();
+        let gutter = (digits(lines).max(3) as f32 + 3.0) * char_width;
         let padding = char_width * 0.5;
         let size = vec2(
             gutter + padding + (self.max_columns + 2) as f32 * char_width,
-            lines as f32 * row_height,
+            rows as f32 * row_height,
         );
         ui.painter()
             .rect_filled(ui.available_rect_before_wrap(), 0.0, palette.background);
+        let area = ui.available_rect_before_wrap();
+        let scrolling = self.autoscroll.update(
+            &ctx,
+            ui.layer_id(),
+            area,
+            [size.x > area.width(), size.y > area.height()],
+        );
         ScrollArea::both()
             .id_salt(id)
             .auto_shrink(false)
@@ -868,28 +1217,66 @@ impl Editor {
                 let clip = ui.clip_rect();
                 let text_left = origin.x + gutter + padding;
                 self.page_rows = ((viewport.height() / row_height) as usize).max(1);
-                let first = ((viewport.min.y / row_height).floor().max(0.0) as usize)
-                    .min(lines.saturating_sub(1));
-                let last = ((viewport.max.y / row_height).ceil().max(0.0) as usize).min(lines);
                 let column = ((viewport.min.x - gutter - padding) / char_width).max(0.0) as usize;
+                let geometry = Geometry {
+                    origin,
+                    left: clip.min.x,
+                    row_height,
+                    char_width,
+                    gutter,
+                    text_left,
+                    column,
+                };
+                if scrolling.offset != vec2(0.0, 0.0) {
+                    ui.scroll_with_delta_animation(-scrolling.offset, ScrollAnimation::none());
+                }
 
-                if response.hovered() {
-                    ctx.set_cursor_icon(CursorIcon::Text);
+                let hover = ctx.input(|input| input.pointer.hover_pos());
+                if response.hovered() && !self.autoscroll.active() {
+                    let on_control = hover.is_some_and(|pos| {
+                        self.fold_control_at(&ctx, &font, &geometry, pos).is_some()
+                    });
+                    ctx.set_cursor_icon(if on_control {
+                        CursorIcon::PointingHand
+                    } else {
+                        CursorIcon::Text
+                    });
                 }
                 let pointer = ctx.input(|input| input.pointer.interact_pos());
                 if let Some(pos) = pointer {
-                    let pressed = ctx.input(|input| input.pointer.primary_pressed());
-                    let secondary =
-                        response.hovered() && ctx.input(|input| input.pointer.secondary_pressed());
-                    let (double, triple) = (response.double_clicked(), response.triple_clicked());
-                    if (pressed && response.hovered())
+                    let swallowed = scrolling.swallowed_click;
+                    let pressed = !swallowed && ctx.input(|input| input.pointer.primary_pressed());
+                    let secondary = !swallowed
+                        && response.hovered()
+                        && ctx.input(|input| input.pointer.secondary_pressed());
+                    if swallowed {
+                        self.press_blocked = true;
+                    } else if pressed {
+                        self.press_blocked = false;
+                    }
+                    let blocked = self.press_blocked;
+                    let (double, triple) = (
+                        !blocked && response.double_clicked(),
+                        !blocked && response.triple_clicked(),
+                    );
+                    let dragged = !blocked && response.dragged_by(PointerButton::Primary);
+                    let fold_line = (pressed && response.hovered())
+                        .then(|| self.fold_control_at(&ctx, &font, &geometry, pos))
+                        .flatten();
+                    if let Some(line) = fold_line {
+                        self.toggle_fold(line);
+                        self.press_blocked = true;
+                        ctx.memory_mut(|memory| memory.request_focus(id));
+                        ctx.request_repaint();
+                    } else if (pressed && response.hovered())
                         || secondary
-                        || response.dragged()
+                        || dragged
                         || double
                         || triple
                     {
-                        let line = (((pos.y - origin.y) / row_height).floor().max(0.0) as usize)
-                            .min(lines - 1);
+                        let row = (((pos.y - origin.y) / row_height).floor().max(0.0) as usize)
+                            .min(rows - 1);
+                        let line = self.line_of(row);
                         let layout = self.line_layout(&ctx, line, column, &font);
                         let hit = layout.start
                             + Self::column_at(&layout, pos.x - text_left, char_width, row_height);
@@ -930,7 +1317,7 @@ impl Editor {
                     let offset = position - self.rope.line_to_char(line);
                     let layout = self.line_layout(&ctx, line, offset, &font);
                     let x = text_left + Self::x_of(&layout, offset, char_width);
-                    let y = origin.y + line as f32 * row_height;
+                    let y = origin.y + self.row_of(line) as f32 * row_height;
                     let target = Rect::from_min_max(
                         pos2(x - gutter - padding - char_width * 2.0, y),
                         pos2(x + char_width * 2.0, y + row_height),
@@ -939,6 +1326,11 @@ impl Editor {
                     ctx.request_repaint();
                 }
 
+                // Folding or unfolding may have changed the rows after the content was sized.
+                let rows = self.rows();
+                let first = ((viewport.min.y / row_height).floor().max(0.0) as usize)
+                    .min(rows.saturating_sub(1));
+                let last = ((viewport.max.y / row_height).ceil().max(0.0) as usize).min(rows);
                 let mut text_clip = clip;
                 text_clip.min.x = clip.min.x + gutter;
                 let painter = ui.painter().with_clip_rect(text_clip);
@@ -953,9 +1345,10 @@ impl Editor {
                         }
                         Rect::from_min_max(pos2(x0, y), pos2(x1, y + row_height))
                     };
-                for line in first..last {
+                for row in first..last {
+                    let line = self.line_of(row);
                     let layout = self.line_layout(&ctx, line, column, &font);
-                    let y = origin.y + line as f32 * row_height;
+                    let y = origin.y + row as f32 * row_height;
                     let (start, end) = (layout.start, layout.start + layout.len);
                     if line == cursor_line {
                         painter.rect_filled(
@@ -991,21 +1384,32 @@ impl Editor {
                         );
                         painter.rect_filled(rect, 0.0, palette.selection);
                     }
+                    let chip = self
+                        .collapsed
+                        .contains_key(&line)
+                        .then(|| chip_rect(&layout, &geometry, y));
                     painter.galley(
                         pos2(text_left + layout.window as f32 * char_width, y),
                         layout.galley,
                         palette.text,
                     );
+                    if let Some(chip) = chip {
+                        painter.rect_filled(chip, 3.0, palette.selection);
+                        for dot in 1..=3 {
+                            let x = chip.min.x + chip.width() * dot as f32 / 4.0;
+                            painter.circle_filled(pos2(x, chip.center().y), 1.5, palette.text);
+                        }
+                    }
                 }
 
-                let caret_layout = self.line_layout(&ctx, cursor_line, cursor_column, &font);
-                let caret_x = text_left + Self::x_of(&caret_layout, cursor_column, char_width);
-                let caret_y = origin.y + cursor_line as f32 * row_height;
-                let caret = Rect::from_min_max(
-                    pos2(caret_x, caret_y),
-                    pos2(caret_x + 2.0, caret_y + row_height),
-                );
-                if focused {
+                if focused && self.hiding(cursor_line).is_none() {
+                    let caret_layout = self.line_layout(&ctx, cursor_line, cursor_column, &font);
+                    let caret_x = text_left + Self::x_of(&caret_layout, cursor_column, char_width);
+                    let caret_y = origin.y + self.row_of(cursor_line) as f32 * row_height;
+                    let caret = Rect::from_min_max(
+                        pos2(caret_x, caret_y),
+                        pos2(caret_x + 2.0, caret_y + row_height),
+                    );
                     painter.rect_filled(caret, 0.0, palette.caret);
                     let to_global = ctx
                         .layer_transform_to_global(ui.layer_id())
@@ -1024,24 +1428,63 @@ impl Editor {
                     Rect::from_min_max(clip.min, pos2(clip.min.x + gutter, clip.max.y));
                 ui.painter()
                     .rect_filled(gutter_rect, 0.0, palette.background);
-                for line in first..last {
-                    let y = origin.y + line as f32 * row_height + row_height * 0.5;
+                let in_gutter =
+                    response.hovered() && hover.is_some_and(|pos| gutter_rect.contains(pos));
+                let arrows = geometry.arrows();
+                for row in first..last {
+                    let line = self.line_of(row);
+                    let middle = origin.y + row as f32 * row_height + row_height * 0.5;
+                    let number_color = if line == cursor_line {
+                        palette.current_line_number
+                    } else {
+                        palette.line_number
+                    };
                     ui.painter().text(
-                        pos2(clip.min.x + gutter - char_width, y),
+                        pos2(arrows.start, middle),
                         Align2::RIGHT_CENTER,
                         line + 1,
                         font.clone(),
-                        if line == cursor_line {
-                            palette.current_line_number
-                        } else {
-                            palette.line_number
-                        },
+                        number_color,
                     );
+                    let folded = self.collapsed.contains_key(&line);
+                    if folded || (in_gutter && self.fold_at(line).is_some()) {
+                        let center = pos2((arrows.start + arrows.end) * 0.5, middle);
+                        ui.painter()
+                            .add(arrow(center, folded, palette.current_line_number));
+                    }
                 }
 
                 self.context_menu(&response, id);
             });
         self.atlas = Some(Self::atlas_state(&ctx));
+    }
+
+    /// Whether a point is on the fold arrow of its line or on the marker of a folded line;
+    /// returns that line.
+    fn fold_control_at(
+        &mut self,
+        ctx: &Context,
+        font: &FontId,
+        geometry: &Geometry,
+        pos: Pos2,
+    ) -> Option<usize> {
+        let row = (pos.y - geometry.origin.y) / geometry.row_height;
+        if row < 0.0 || row as usize >= self.rows() {
+            return None;
+        }
+        let row = row as usize;
+        let line = self.line_of(row);
+        if geometry.arrows().contains(&pos.x) {
+            return self.fold_at(line).map(|_| line);
+        }
+        if pos.x < geometry.left + geometry.gutter || !self.collapsed.contains_key(&line) {
+            return None;
+        }
+        let layout = self.line_layout(ctx, line, geometry.column, font);
+        let y = geometry.origin.y + row as f32 * geometry.row_height;
+        chip_rect(&layout, geometry, y)
+            .contains(pos)
+            .then_some(line)
     }
 
     fn atlas_state(ctx: &Context) -> AtlasState {
@@ -1060,16 +1503,20 @@ impl Editor {
         let selected = !selection.is_empty();
         let editable = self.editable;
         let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
+        let (can_fold, can_unfold) = (self.can_fold(), self.can_unfold());
+        let (can_fold_all, can_unfold_all) = (self.can_fold_all(), self.can_unfold_all());
         let mut chosen = None;
         response.context_menu(|ui| {
             let mut item = |ui: &mut Ui,
                             label: &str,
-                            modifiers: Modifiers,
-                            key: Key,
+                            shortcut: Option<(Modifiers, Key)>,
                             enabled: bool,
                             action: MenuAction| {
-                let shortcut = ctx.format_shortcut(&KeyboardShortcut::new(modifiers, key));
-                let button = Button::new(label).shortcut_text(shortcut);
+                let mut button = Button::new(label);
+                if let Some((modifiers, key)) = shortcut {
+                    button = button
+                        .shortcut_text(ctx.format_shortcut(&KeyboardShortcut::new(modifiers, key)));
+                }
                 if ui.add_enabled(enabled, button).clicked() {
                     chosen = Some(action);
                     ui.close();
@@ -1079,16 +1526,14 @@ impl Editor {
             item(
                 ui,
                 "Undo",
-                command,
-                Key::Z,
+                Some((command, Key::Z)),
                 editable && can_undo,
                 MenuAction::Undo,
             );
             item(
                 ui,
                 "Redo",
-                command,
-                Key::Y,
+                Some((command, Key::Y)),
                 editable && can_redo,
                 MenuAction::Redo,
             );
@@ -1096,18 +1541,28 @@ impl Editor {
             item(
                 ui,
                 "Cut",
-                command,
-                Key::X,
+                Some((command, Key::X)),
                 editable && selected,
                 MenuAction::Cut,
             );
-            item(ui, "Copy", command, Key::C, selected, MenuAction::Copy);
-            item(ui, "Paste", command, Key::V, editable, MenuAction::Paste);
+            item(
+                ui,
+                "Copy",
+                Some((command, Key::C)),
+                selected,
+                MenuAction::Copy,
+            );
+            item(
+                ui,
+                "Paste",
+                Some((command, Key::V)),
+                editable,
+                MenuAction::Paste,
+            );
             item(
                 ui,
                 "Delete",
-                Modifiers::NONE,
-                Key::Delete,
+                Some((Modifiers::NONE, Key::Delete)),
                 editable && selected,
                 MenuAction::Delete,
             );
@@ -1115,10 +1570,33 @@ impl Editor {
             item(
                 ui,
                 "Select all",
-                command,
-                Key::A,
+                Some((command, Key::A)),
                 self.len_chars() > 0,
                 MenuAction::SelectAll,
+            );
+            ui.separator();
+            let command_shift = command | Modifiers::SHIFT;
+            item(
+                ui,
+                "Fold",
+                Some((command_shift, Key::OpenBracket)),
+                can_fold,
+                MenuAction::Fold,
+            );
+            item(
+                ui,
+                "Unfold",
+                Some((command_shift, Key::CloseBracket)),
+                can_unfold,
+                MenuAction::Unfold,
+            );
+            item(ui, "Fold all", None, can_fold_all, MenuAction::FoldAll);
+            item(
+                ui,
+                "Unfold all",
+                None,
+                can_unfold_all,
+                MenuAction::UnfoldAll,
             );
         });
         let Some(action) = chosen else {
@@ -1141,6 +1619,10 @@ impl Editor {
             MenuAction::Paste => ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
             MenuAction::Delete => self.delete(selection),
             MenuAction::SelectAll => self.select_all(),
+            MenuAction::Fold => self.fold(),
+            MenuAction::Unfold => self.unfold(),
+            MenuAction::FoldAll => self.fold_all(),
+            MenuAction::UnfoldAll => self.unfold_all(),
         }
     }
 }
@@ -1316,5 +1798,216 @@ mod tests {
         // Second line, far right: the caret moves to its end.
         frame(&mut editor, right_click(pos2(700.0, 25.0)));
         assert_eq!(editor.selection(), 23..23);
+    }
+
+    const NESTED: &str = "{\n  \"a\": {\n    \"b\": 1,\n    \"c\": 2\n  },\n  \"d\": 3\n}";
+
+    fn foldable(text: &str) -> Editor {
+        let mut editor = editor(text);
+        editor.set_folds(crate::fold::regions(text, Kind::Json));
+        editor
+    }
+
+    #[test]
+    fn folded_blocks_hide_their_lines_and_rows_map_back_to_lines() {
+        let mut editor = foldable(NESTED);
+        assert_eq!(editor.rows(), 7);
+        assert!(editor.can_fold_all() && !editor.can_unfold_all());
+
+        assert!(editor.toggle_fold(1));
+        assert_eq!(editor.rows(), 5);
+        let rows: Vec<_> = (0..5).map(|row| editor.line_of(row)).collect();
+        assert_eq!(rows, [0, 1, 4, 5, 6]);
+        let lines: Vec<_> = (0..7).map(|line| editor.row_of(line)).collect();
+        assert_eq!(lines, [0, 1, 1, 1, 2, 3, 4]);
+
+        editor.fold_all();
+        assert_eq!(editor.rows(), 2);
+        assert_eq!((editor.line_of(0), editor.line_of(1)), (0, 6));
+        assert_eq!(editor.row_of(3), 0);
+        editor.unfold_all();
+        assert_eq!(editor.rows(), 7);
+    }
+
+    #[test]
+    fn the_caret_leaves_folded_lines_and_moves_over_them_by_rows() {
+        let mut editor = foldable(NESTED);
+        let inside = editor.rope.line_to_char(2) + 2;
+        editor.place_cursor(inside);
+        assert!(editor.can_fold());
+        editor.fold();
+        // The innermost block around the caret is folded and the caret stays on its first line.
+        assert_eq!(editor.line_column(), (1, editor.line_len(1)));
+        assert_eq!(editor.rows(), 5);
+
+        editor.vertical(1, false);
+        assert_eq!(editor.line_column().0, 4);
+        editor.vertical(-1, false);
+        assert_eq!(editor.line_column().0, 1);
+        assert!(editor.can_unfold());
+        editor.unfold();
+        assert_eq!(editor.rows(), 7);
+    }
+
+    #[test]
+    fn selecting_text_inside_a_fold_unfolds_it() {
+        let mut editor = foldable(NESTED);
+        editor.fold_all();
+        let target = editor.rope.line_to_char(3);
+        editor.select_range(target, target + 3);
+        assert_eq!(editor.rows(), 7);
+        assert_eq!(editor.line_column().0, 3);
+    }
+
+    #[test]
+    fn edits_move_folds_with_their_lines_and_drop_the_ones_they_break() {
+        let mut editor = foldable(NESTED);
+        assert!(editor.toggle_fold(1));
+        editor.replace(0..0, "x\n");
+        assert_eq!(editor.collapsed.get(&2), Some(&5));
+        assert_eq!(editor.rows(), 6);
+
+        // Typing in the lines of a fold keeps it; editing its first line only keeps it
+        // while the lines of the block stay the same.
+        let first_line_end = editor.rope.line_to_char(2) + editor.line_len(2);
+        editor.replace(first_line_end..first_line_end, " ");
+        assert_eq!(editor.collapsed.get(&2), Some(&5));
+        let last = editor.rope.line_to_char(4);
+        editor.replace(last..last, "\n");
+        assert!(editor.collapsed.is_empty());
+        assert_eq!(editor.rows(), editor.rope.len_lines());
+    }
+
+    #[test]
+    fn new_folds_keep_only_the_folded_blocks_that_still_exist() {
+        let mut editor = foldable(NESTED);
+        assert!(editor.toggle_fold(1));
+        let same = crate::fold::regions(NESTED, Kind::Json);
+        editor.set_folds(same);
+        assert_eq!(editor.collapsed.len(), 1);
+        editor.set_folds(vec![crate::fold::Region { start: 0, end: 6 }]);
+        assert!(editor.collapsed.is_empty());
+        assert_eq!(editor.rows(), 7);
+    }
+
+    #[test]
+    fn replace_all_and_new_text_drop_folds() {
+        let mut editor = foldable(NESTED);
+        editor.fold_all();
+        editor.set_search("\"", true);
+        assert_eq!(editor.replace_all("'"), 8);
+        assert_eq!(editor.rows(), editor.rope.len_lines());
+        assert!(!editor.can_fold_all());
+
+        let mut editor = foldable(NESTED);
+        editor.fold_all();
+        editor.set_text("{}");
+        assert_eq!(editor.rows(), 1);
+        assert!(!editor.can_unfold_all());
+    }
+
+    struct Screen {
+        ctx: Context,
+        id: Id,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            Self {
+                ctx: Context::default(),
+                id: Id::unique("editor"),
+            }
+        }
+
+        fn frame(&self, editor: &mut Editor, events: Vec<Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            self.ctx
+                .run_ui(input, |ui| editor.ui(ui, self.id, false, &theme::DARK))
+                .textures_delta
+                .clear();
+        }
+
+        fn press(&self, editor: &mut Editor, pos: Pos2, button: PointerButton, pressed: bool) {
+            let events = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            self.frame(editor, events);
+        }
+    }
+
+    fn metrics(ctx: &Context) -> (f32, f32) {
+        let font = FontId::monospace(FONT_SIZE);
+        ctx.fonts_mut(|fonts| (fonts.row_height(&font), fonts.glyph_width(&font, 'M')))
+    }
+
+    #[test]
+    fn clicking_the_arrow_in_the_gutter_folds_without_moving_the_caret() {
+        let screen = Screen::new();
+        let mut editor = foldable("{\n  \"a\": 1\n}");
+        editor.place_cursor(1);
+        screen.frame(&mut editor, vec![]);
+        let (row_height, char_width) = metrics(&screen.ctx);
+        let arrow = pos2(char_width * 5.0, row_height * 0.5);
+
+        screen.press(&mut editor, arrow, PointerButton::Primary, true);
+        screen.press(&mut editor, arrow, PointerButton::Primary, false);
+        assert_eq!(editor.rows(), 2);
+        assert_eq!(editor.selection(), 1..1);
+
+        // The same arrow, now showing a folded block, opens it again.
+        screen.press(&mut editor, arrow, PointerButton::Primary, true);
+        screen.press(&mut editor, arrow, PointerButton::Primary, false);
+        assert_eq!(editor.rows(), 3);
+        assert_eq!(editor.selection(), 1..1);
+
+        // A line that starts no block has no arrow to click.
+        let plain = pos2(char_width * 5.0, row_height * 1.5);
+        screen.press(&mut editor, plain, PointerButton::Primary, true);
+        screen.press(&mut editor, plain, PointerButton::Primary, false);
+        assert_eq!(editor.rows(), 3);
+    }
+
+    #[test]
+    fn middle_click_autoscroll_moves_the_view_towards_the_pointer() {
+        let screen = Screen::new();
+        let text = (0..300)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut editor = editor(&text);
+        screen.frame(&mut editor, vec![]);
+        let bottom_line = |editor: &Editor| editor.layouts.keys().map(|key| key.0).max().unwrap();
+        let before = bottom_line(&editor);
+
+        let anchor = pos2(300.0, 100.0);
+        screen.press(&mut editor, anchor, PointerButton::Middle, true);
+        screen.press(&mut editor, anchor, PointerButton::Middle, false);
+        assert!(editor.autoscroll.active());
+        for _ in 0..30 {
+            screen.frame(&mut editor, vec![Event::PointerMoved(pos2(300.0, 300.0))]);
+        }
+        assert!(bottom_line(&editor) > before + 20);
+        assert_eq!(
+            editor.selection(),
+            0..0,
+            "autoscrolling does not edit or select"
+        );
+
+        // The click that stops it is not a click on the text.
+        let target = pos2(300.0, 300.0);
+        screen.press(&mut editor, target, PointerButton::Primary, true);
+        screen.press(&mut editor, target, PointerButton::Primary, false);
+        assert!(!editor.autoscroll.active());
+        assert_eq!(editor.selection(), 0..0);
     }
 }

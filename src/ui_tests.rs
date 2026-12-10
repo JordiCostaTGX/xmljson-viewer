@@ -538,6 +538,286 @@ fn dirty_tabs_ask_before_closing_and_clean_tabs_close_directly() {
 }
 
 #[test]
+fn foldable_blocks_are_found_for_the_loaded_text_and_dropped_when_it_changes_shape() {
+    let mut app = App::new(None);
+    load(
+        &mut app,
+        0,
+        "{\n  \"a\": {\n    \"b\": 1\n  }\n}",
+        Kind::Json,
+    );
+    wait(&mut app, |app| app.tabs[0].editor.can_fold_all());
+    app.tabs[0].editor.fold_all();
+    assert!(app.tabs[0].editor.can_unfold_all());
+
+    load(&mut app, 0, "<a>\n  <b>\n    <c/>\n  </b>\n</a>", Kind::Xml);
+    wait(&mut app, |app| app.tabs[0].editor.can_fold_all());
+    assert!(!app.tabs[0].editor.can_unfold_all());
+}
+
+fn find_text(output: &egui::FullOutput, wanted: &str) -> Option<Rect> {
+    fn walk(shape: &egui::Shape, wanted: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => {
+                Some(text.galley.rect.translate(text.pos.to_vec2()))
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| walk(shape, wanted)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| walk(&clipped.shape, wanted))
+}
+
+struct HoverSession {
+    ctx: egui::Context,
+    time: f64,
+}
+
+impl HoverSession {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        Self { ctx, time: 0.0 }
+    }
+
+    fn frame(&mut self, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += 0.1;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_ui(input, |ui| app.show(ui, None));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn position(&mut self, app: &mut App, label: &str) -> Pos2 {
+        for _ in 0..3 {
+            self.frame(app, vec![]);
+        }
+        let output = self.frame(app, vec![]);
+        find_text(&output, label)
+            .unwrap_or_else(|| panic!("no control labelled {label:?}"))
+            .center()
+    }
+
+    fn hover(&mut self, app: &mut App, label: &str) -> egui::FullOutput {
+        let pos = self.position(app, label);
+        self.frame(app, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..12 {
+            self.frame(app, vec![]);
+        }
+        self.frame(app, vec![])
+    }
+
+    fn click(&mut self, app: &mut App, label: &str) {
+        let pos = self.position(app, label);
+        for pressed in [true, false] {
+            self.frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn dismiss_menu(&mut self, app: &mut App) {
+        self.frame(
+            app,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+}
+
+#[test]
+fn menu_and_bottom_bar_tooltips_explain_commands_without_activating_them() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    load(&mut app, 0, "{\n  \"a\": 1\n}", Kind::Json);
+
+    let output = screen.hover(&mut app, "New tab");
+    assert!(find_text(&output, "Create an empty document in a new tab.").is_some());
+    assert!(find_text(&output, "Shortcut: Ctrl+T").is_some());
+    assert_eq!(app.tabs.len(), 1, "hovering does not activate the command");
+    screen.click(&mut app, "New tab");
+    assert_eq!(app.tabs.len(), 2, "the tooltip does not block clicking");
+    app.active = 0;
+
+    let output = screen.hover(&mut app, "Decode");
+    assert!(find_text(&output, "No keyboard shortcut").is_some());
+    assert!(find_text(&output, Action::Decode.description()).is_some());
+
+    screen.click(&mut app, "Edit");
+    let output = screen.hover(&mut app, "Fold");
+    assert!(find_text(&output, Action::Fold.description()).is_some());
+    assert!(find_text(&output, "Shortcut: Ctrl+Shift+[").is_some());
+    assert!(!app.tabs[0].editor.can_unfold_all());
+    screen.click(&mut app, "Fold");
+    assert!(app.tabs[0].editor.can_unfold_all());
+    screen.dismiss_menu(&mut app);
+
+    screen.click(&mut app, "Options");
+    let output = screen.hover(&mut app, "Case-sensitive search");
+    assert!(
+        find_text(
+            &output,
+            "Make find and replace distinguish uppercase from lowercase."
+        )
+        .is_some()
+    );
+    assert!(find_text(&output, "No keyboard shortcut").is_some());
+    assert!(app.search_case_sensitive);
+    screen.dismiss_menu(&mut app);
+
+    app.search_visible = true;
+    app.replace_visible = true;
+    let output = screen.hover(&mut app, "Next");
+    assert!(find_text(&output, "Shortcut: F3 / Enter (search field)").is_some());
+    let output = screen.hover(&mut app, "Replace");
+    assert!(find_text(&output, "Shortcut: Enter (replace field)").is_some());
+    app.search_visible = false;
+    app.replace_visible = false;
+
+    screen.click(&mut app, "Edit");
+    let output = screen.hover(&mut app, "Replace");
+    assert!(find_text(&output, "Shortcut: Ctrl+Alt+F / Ctrl+H").is_some());
+    screen.dismiss_menu(&mut app);
+
+    screen.ctx.set_os(egui::os::OperatingSystem::Mac);
+    screen.click(&mut app, "Edit");
+    let output = screen.hover(&mut app, "Replace");
+    assert!(
+        find_text(&output, "Shortcut: Option+Cmd+F").is_some(),
+        "macOS shows Cmd+Option+F, not Cmd+H (which hides the application)"
+    );
+}
+
+#[test]
+fn shared_shortcuts_keep_aliases_precedence_and_focus_rules() {
+    let mut app = App::new(None);
+    let command = Modifiers::CTRL | Modifiers::COMMAND;
+    let command_shift = command | Modifiers::SHIFT;
+    let press = |app: &App, key: Key, modifiers: Modifiers, focus: Option<&str>| {
+        let ctx = egui::Context::default();
+        let input = RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut actions = vec![];
+        ctx.run_ui(input, |ui| {
+            if let Some(focus) = focus {
+                ui.memory_mut(|memory| memory.request_focus(Id::unique(focus)));
+            }
+            actions = app.shortcuts(ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        actions
+    };
+    for (key, modifiers, expected) in [
+        (Key::S, command_shift, Action::SaveAs),
+        (Key::S, command, Action::Save),
+        (Key::F, command | Modifiers::ALT, Action::Replace),
+        (Key::H, command, Action::Replace),
+        (Key::Z, command_shift, Action::Redo),
+        (Key::Y, command, Action::Redo),
+        (Key::F3, Modifiers::SHIFT, Action::Previous),
+        (Key::OpenCurlyBracket, command_shift, Action::Fold),
+        (Key::CloseBracket, command_shift, Action::Unfold),
+    ] {
+        assert_eq!(press(&app, key, modifiers, None), vec![expected]);
+    }
+    for focus in [SEARCH_ID, REPLACE_ID] {
+        assert!(press(&app, Key::OpenBracket, command_shift, Some(focus)).is_empty());
+        assert!(press(&app, Key::Z, command, Some(focus)).is_empty());
+        assert_eq!(
+            press(&app, Key::F, command | Modifiers::ALT, Some(focus)),
+            vec![Action::Replace]
+        );
+    }
+    assert!(press(&app, Key::Escape, Modifiers::NONE, None).is_empty());
+    app.search_visible = true;
+    assert_eq!(
+        press(&app, Key::Escape, Modifiers::NONE, None),
+        vec![Action::HideSearch]
+    );
+    app.dialog = Some(Dialog::Quit);
+    assert!(press(&app, Key::T, command, None).is_empty());
+}
+
+#[test]
+fn middle_clicking_a_tab_closes_it_and_asks_first_when_it_has_changes() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(Some(ctx.clone()));
+    app.new_tab();
+    app.tabs[0].editor.replace(0..0, "{}");
+    app.process_changes(Instant::now());
+    assert!(app.tabs[0].dirty);
+
+    let frame = |app: &mut App, events: Vec<egui::Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.show(ui, None));
+        output.textures_delta.clear();
+        output
+    };
+    let middle_click = |app: &mut App, label: &str| {
+        for _ in 0..3 {
+            frame(app, vec![]);
+        }
+        let output = frame(app, vec![]);
+        let position = find_text(&output, label)
+            .unwrap_or_else(|| panic!("no tab labelled {label:?}"))
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(app, vec![egui::Event::PointerMoved(position), button(true)]);
+        frame(app, vec![button(false)]);
+    };
+
+    let clean = app.tabs[1].title();
+    middle_click(&mut app, &clean);
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.dialog.is_none());
+
+    let dirty = format!("{} *", app.tabs[0].title());
+    middle_click(&mut app, &dirty);
+    assert_eq!(app.tabs.len(), 1);
+    assert!(matches!(app.dialog, Some(Dialog::CloseTab(_))));
+}
+
+#[test]
 fn replace_respects_case_option_and_marks_the_tab_dirty() {
     let mut app = App::new(None);
     load(&mut app, 0, r#"{"Name":"a","name":"b"}"#, Kind::Json);

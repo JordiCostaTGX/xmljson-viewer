@@ -1,6 +1,7 @@
 use crate::{
     document::{self, Document, Kind},
     editor::Editor,
+    fold::{self, Region},
     settings::{self, Settings},
     theme::Theme,
     tree::Tree,
@@ -89,6 +90,7 @@ const ARCHIVE_JOB: u64 = u64::MAX;
 
 enum Task {
     Parse(Arc<str>, Kind),
+    Folds(Arc<str>, Kind),
     Open(PathBuf),
     ListZip(PathBuf),
     OpenZip {
@@ -131,6 +133,7 @@ struct ZipListing {
 
 enum Output {
     Parsed(Result<Arc<Document>, String>),
+    Folded(Vec<Region>),
     Opened(Result<OpenedSet, String>),
     Listed(Result<ZipListing, String>),
     Formatted(Result<String, String>),
@@ -174,6 +177,7 @@ fn worker(notify: impl Fn() + Send + 'static) -> (mpsc::Sender<Job>, mpsc::Recei
                 Task::Parse(text, kind) => {
                     Output::Parsed(document::parse(text, kind, cancelled).map(Arc::new))
                 }
+                Task::Folds(text, kind) => Output::Folded(fold::regions(&text, kind)),
                 Task::Open(path) => Output::Opened(open_path(&path, &cancelled)),
                 Task::ListZip(path) => Output::Listed(list_zip(&path, &cancelled)),
                 Task::OpenZip {
@@ -474,8 +478,155 @@ enum Action {
     ParseJson,
     ExpandAll,
     CollapseAll,
+    Fold,
+    Unfold,
+    FoldAll,
+    UnfoldAll,
     CheckForUpdates,
     Decode,
+}
+
+// Shared by keyboard handling and command tooltips. More specific shortcuts go first.
+const ACTION_SHORTCUTS: &[(Modifiers, Key, Action)] = {
+    let command = Modifiers::COMMAND;
+    let command_shift = command.plus(Modifiers::SHIFT);
+    &[
+        (command_shift, Key::S, Action::SaveAs),
+        (command_shift, Key::N, Action::NewWindow),
+        (command, Key::S, Action::Save),
+        (command, Key::T, Action::New),
+        (command, Key::O, Action::Open),
+        (command, Key::W, Action::CloseActive),
+        (command, Key::Q, Action::Quit),
+        (command, Key::E, Action::Select),
+        (command, Key::L, Action::Reveal),
+        (command, Key::I, Action::Format),
+        // Cmd+H hides the app on macOS, so Cmd+Option+F also opens replace.
+        (command.plus(Modifiers::ALT), Key::F, Action::Replace),
+        (command, Key::H, Action::Replace),
+        (command, Key::F, Action::Search),
+        (Modifiers::SHIFT, Key::F3, Action::Previous),
+        (Modifiers::NONE, Key::F3, Action::Next),
+        (command_shift, Key::Z, Action::Redo),
+        (command, Key::Z, Action::Undo),
+        (command, Key::Y, Action::Redo),
+        (command, Key::A, Action::SelectAll),
+        // Layouts may report the shifted bracket as a curly bracket.
+        (command_shift, Key::OpenBracket, Action::Fold),
+        (command_shift, Key::OpenCurlyBracket, Action::Fold),
+        (command_shift, Key::CloseBracket, Action::Unfold),
+        (command_shift, Key::CloseCurlyBracket, Action::Unfold),
+        (Modifiers::NONE, Key::Escape, Action::HideSearch),
+    ]
+};
+
+fn command_help(ui: &mut egui::Ui, description: &str, shortcuts: &[String]) {
+    ui.set_max_width(320.0);
+    ui.label(description);
+    ui.separator();
+    if shortcuts.is_empty() {
+        ui.weak("No keyboard shortcut");
+    } else {
+        ui.label(format!("Shortcut: {}", shortcuts.join(" / ")));
+    }
+}
+
+fn mouse_command_help(response: egui::Response, description: &str) -> egui::Response {
+    response.on_hover_ui(|ui| command_help(ui, description, &[]))
+}
+
+impl Action {
+    fn description(self) -> &'static str {
+        match self {
+            Self::New => "Create an empty document in a new tab.",
+            Self::NewWindow => "Open another viewer window with an empty document.",
+            Self::MoveToNewWindow(_) => "Move this saved, unmodified tab to a new window.",
+            Self::Open => "Open JSON, XML or ZIP files in the viewer.",
+            Self::OpenEmbedded { .. } => {
+                "Open the embedded document in a new tab without changing the source."
+            }
+            Self::Save => {
+                "Save the active document; choose a file name if it has not been saved yet."
+            }
+            Self::SaveAs => "Save the active document under a different file name.",
+            Self::CloseActive | Self::Close(_) => {
+                "Close the tab, asking first if it has unsaved changes."
+            }
+            Self::Activate(_) => "Switch to this document.",
+            Self::Quit => "Quit the viewer, asking first if any document has unsaved changes.",
+            Self::Select => "Select the element at the caret and reveal its path in the tree.",
+            Self::Reveal => {
+                "Select and expand the tree node at the caret, then scroll it into view."
+            }
+            Self::Format => "Format the document with two-space indentation.",
+            Self::Search => "Show or hide search and focus the search field.",
+            Self::Replace => "Show or hide the search and replace fields.",
+            Self::ReplaceNext => "Select the next match, or replace it if it is already selected.",
+            Self::ReplaceAll => "Replace every match in the document as one undoable edit.",
+            Self::Next => "Select the next search match, wrapping at the end of the document.",
+            Self::Previous => {
+                "Select the previous search match, wrapping at the start of the document."
+            }
+            Self::HideSearch => "Close search and replace and return focus to the editor.",
+            Self::Undo => "Undo the last edit in the active document.",
+            Self::Redo => "Restore the last edit that was undone.",
+            Self::SelectAll => "Select all text in the active document.",
+            Self::ParseXml => {
+                "Analyze the source as XML and rebuild the tree. Does not convert JSON to XML."
+            }
+            Self::ParseJson => {
+                "Analyze the source as JSON and rebuild the tree. Does not convert XML to JSON."
+            }
+            Self::ExpandAll => "Expand every branch of the tree.",
+            Self::CollapseAll => {
+                "Collapse the tree, leaving roots and their direct children visible."
+            }
+            Self::Fold => {
+                "Hide the inner lines of the block at the caret without changing the text."
+            }
+            Self::Unfold => "Show the hidden lines of the folded block at the caret.",
+            Self::FoldAll => "Fold every multiline block in the editor without changing the text.",
+            Self::UnfoldAll => "Show all folded lines in the editor.",
+            Self::CheckForUpdates => {
+                "Check GitHub for a newer release and offer its download page."
+            }
+            Self::Decode => {
+                "Decode escaped JSON or XML in the selection, or the whole document if nothing is selected."
+            }
+        }
+    }
+
+    fn help(self, response: egui::Response) -> egui::Response {
+        response.on_hover_ui(|ui| {
+            let mut shortcuts: Vec<String> = ACTION_SHORTCUTS
+                .iter()
+                .filter(|&&(_, key, action)| {
+                    action == self
+                        && !matches!(key, Key::OpenCurlyBracket | Key::CloseCurlyBracket)
+                        && !(ui.ctx().os().is_mac() && key == Key::H)
+                })
+                .map(|&(modifiers, key, _)| {
+                    // Display "[" instead of "OpenBracket", keeping readable Ctrl/Cmd names.
+                    KeyboardShortcut::new(modifiers, key).format(
+                        &egui::ModifierNames {
+                            is_short: true,
+                            ..egui::ModifierNames::NAMES
+                        },
+                        ui.ctx().os().is_mac(),
+                    )
+                })
+                .collect();
+            let field = match self {
+                Self::Next => Some("search field"),
+                Self::ReplaceNext => Some("replace field"),
+                _ => None,
+            };
+            if let Some(field) = field {
+                shortcuts.push(format!("Enter ({field})"));
+            }
+            command_help(ui, self.description(), &shortcuts);
+        })
+    }
 }
 
 enum Dialog {
@@ -753,6 +904,7 @@ impl App {
         }
         tab.set_kind(kind);
         tab.status = "Parsing…".into();
+        self.submit(index, Task::Folds(text.clone(), kind));
         self.submit(index, Task::Parse(text, kind));
     }
 
@@ -1072,6 +1224,11 @@ impl App {
             match output {
                 Output::Listed(_) => return,
                 Output::Parsed(parsed) => tab.install_document(revision, parsed),
+                Output::Folded(regions) => {
+                    if tab.editor.version() == tab.seen_version {
+                        tab.editor.set_folds(regions);
+                    }
+                }
                 Output::Opened(result) => opened = Some(result),
                 Output::Formatted(Ok(text)) => {
                     let len = tab.editor.len_chars();
@@ -1204,6 +1361,7 @@ impl App {
             tab.untitled_name = name;
         }
         tab.install_document(revision, parsed);
+        self.submit(index, Task::Folds(text, kind));
     }
 
     fn decode_opened_tab(&mut self, index: usize) {
@@ -1443,6 +1601,10 @@ impl App {
             Action::ParseJson => self.parse(index, Some(Kind::Json)),
             Action::ExpandAll => self.tabs[index].tree.expand_all(),
             Action::CollapseAll => self.tabs[index].tree.collapse_all(),
+            Action::Fold => self.tabs[index].editor.fold(),
+            Action::Unfold => self.tabs[index].editor.unfold(),
+            Action::FoldAll => self.tabs[index].editor.fold_all(),
+            Action::UnfoldAll => self.tabs[index].editor.unfold_all(),
             Action::CheckForUpdates => self.start_update_check(true),
         }
     }
@@ -1451,44 +1613,22 @@ impl App {
         if self.dialog.is_some() {
             return vec![];
         }
-        let command = Modifiers::COMMAND;
-        let command_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-        // More specific shortcuts first: Ctrl+S also matches Ctrl+Shift+S logically.
-        let mut table = vec![
-            (command_shift, Key::S, Action::SaveAs),
-            (command_shift, Key::N, Action::NewWindow),
-            (command, Key::S, Action::Save),
-            (command, Key::T, Action::New),
-            (command, Key::O, Action::Open),
-            (command, Key::W, Action::CloseActive),
-            (command, Key::Q, Action::Quit),
-            (command, Key::E, Action::Select),
-            (command, Key::L, Action::Reveal),
-            (command, Key::I, Action::Format),
-            // Cmd+H hides the app on macOS, so Cmd+Option+F also opens replace.
-            (command | Modifiers::ALT, Key::F, Action::Replace),
-            (command, Key::H, Action::Replace),
-            (command, Key::F, Action::Search),
-            (Modifiers::SHIFT, Key::F3, Action::Previous),
-            (Modifiers::NONE, Key::F3, Action::Next),
-        ];
         let typing_in_search = ctx.memory(|memory| {
             memory.has_focus(Id::unique(SEARCH_ID)) || memory.has_focus(Id::unique(REPLACE_ID))
         });
-        if !typing_in_search {
-            table.extend([
-                (command_shift, Key::Z, Action::Redo),
-                (command, Key::Z, Action::Undo),
-                (command, Key::Y, Action::Redo),
-                (command, Key::A, Action::SelectAll),
-            ]);
-        }
-        if self.search_visible {
-            table.push((Modifiers::NONE, Key::Escape, Action::HideSearch));
-        }
         ctx.input_mut(|input| {
-            table
-                .into_iter()
+            ACTION_SHORTCUTS
+                .iter()
+                .copied()
+                .filter(|&(_, _, action)| match action {
+                    Action::Undo
+                    | Action::Redo
+                    | Action::SelectAll
+                    | Action::Fold
+                    | Action::Unfold => !typing_in_search,
+                    Action::HideSearch => self.search_visible,
+                    _ => true,
+                })
                 .filter(|(modifiers, key, _)| {
                     input.consume_shortcut(&KeyboardShortcut::new(*modifiers, *key))
                 })
@@ -1666,7 +1806,7 @@ impl App {
                         ("Close tab", Action::CloseActive),
                         ("Quit", Action::Quit),
                     ] {
-                        if ui.button(label).clicked() {
+                        if action.help(ui.button(label)).clicked() {
                             actions.push(action);
                         }
                     }
@@ -1680,46 +1820,54 @@ impl App {
                         ("Replace", Action::Replace),
                         ("Undo", Action::Undo),
                         ("Redo", Action::Redo),
+                        ("Fold", Action::Fold),
+                        ("Unfold", Action::Unfold),
+                        ("Fold all", Action::FoldAll),
+                        ("Unfold all", Action::UnfoldAll),
                     ] {
-                        if ui.button(label).clicked() {
+                        if action.help(ui.button(label)).clicked() {
                             actions.push(action);
                         }
                     }
                 });
                 ui.menu_button("Options", |ui| {
-                    let response = ui
-                        .checkbox(
+                    let response = mouse_command_help(
+                        ui.checkbox(
                             &mut self.open_files_in_new_window,
                             "Open files in new windows",
-                        )
-                        .on_hover_text(
-                            "Files opened from the file explorer or the command line \
-                             start their own window instead of a tab",
-                        );
+                        ),
+                        "Files opened from the file explorer or the command line \
+                         start their own window instead of a tab.",
+                    );
                     if response.changed() && self.persist_settings {
                         let value = self.open_files_in_new_window;
                         settings::update(|settings| settings.open_files_in_new_window = value);
                     }
-                    let response = ui
-                        .checkbox(&mut self.search_case_sensitive, "Case-sensitive search")
-                        .on_hover_text("Find and replace distinguish uppercase from lowercase");
+                    let response = mouse_command_help(
+                        ui.checkbox(&mut self.search_case_sensitive, "Case-sensitive search"),
+                        "Make find and replace distinguish uppercase from lowercase.",
+                    );
                     if response.changed() && self.persist_settings {
                         let value = self.search_case_sensitive;
                         settings::update(|settings| settings.search_case_sensitive = value);
                     }
-                    let response = ui
-                        .checkbox(&mut self.decode_on_open, "Decode files on open")
-                        .on_hover_text(
-                            "Opened files are decoded and structured as with Decode; \
-                             Ctrl+Z restores the original text",
-                        );
+                    let response = mouse_command_help(
+                        ui.checkbox(&mut self.decode_on_open, "Decode files on open"),
+                        "Decode and structure opened files automatically. \
+                         Use Undo to restore the original text.",
+                    );
                     if response.changed() && self.persist_settings {
                         let value = self.decode_on_open;
                         settings::update(|settings| settings.decode_on_open = value);
                     }
-                    ui.menu_button("Theme", |ui| {
+                    let theme_menu = ui.menu_button("Theme", |ui| {
                         for theme in Theme::ALL {
-                            if ui.radio(self.theme == theme, theme.name()).clicked() {
+                            if mouse_command_help(
+                                ui.radio(self.theme == theme, theme.name()),
+                                &format!("Use the {} color theme and remember it for future sessions.", theme.name()),
+                            )
+                            .clicked()
+                            {
                                 self.theme = theme;
                                 if self.persist_settings {
                                     settings::update(|settings| settings.theme = theme.id().into());
@@ -1727,9 +1875,11 @@ impl App {
                             }
                         }
                     });
-                    let response = ui
-                        .checkbox(&mut self.check_for_updates, "Check for updates at startup")
-                        .on_hover_text("At most once a day; asks GitHub for the latest release");
+                    mouse_command_help(theme_menu.response, "Choose the viewer's color theme.");
+                    let response = mouse_command_help(
+                        ui.checkbox(&mut self.check_for_updates, "Check for updates at startup"),
+                        "Ask GitHub for the latest release at startup, at most once a day.",
+                    );
                     if response.changed() && self.persist_settings {
                         let value = self.check_for_updates;
                         settings::update(|settings| settings.check_for_updates = value);
@@ -1737,10 +1887,18 @@ impl App {
                 });
                 ui.menu_button("Help", |ui| {
                     ui.label(format!("{APP_TITLE} {CURRENT_VERSION}"));
-                    if ui.button("Check for updates").clicked() {
+                    if Action::CheckForUpdates
+                        .help(ui.button("Check for updates"))
+                        .clicked()
+                    {
                         actions.push(Action::CheckForUpdates);
                     }
-                    if ui.button("Releases page").clicked() {
+                    if mouse_command_help(
+                        ui.button("Releases page"),
+                        "Open the GitHub releases page in your browser for downloads and release notes.",
+                    )
+                    .clicked()
+                    {
                         ui.ctx()
                             .open_url(egui::OpenUrl::new_tab(crate::update::RELEASES_PAGE));
                     }
@@ -1756,6 +1914,9 @@ impl App {
                             let response = ui.selectable_label(index == self.active, label);
                             if response.clicked() {
                                 actions.push(Action::Activate(index));
+                            }
+                            if response.middle_clicked() {
+                                actions.push(Action::Close(tab.id));
                             }
                             response.context_menu(|ui| {
                                 let movable = tab.path.is_some() && !tab.dirty && !tab.saving;
@@ -1820,7 +1981,7 @@ impl App {
                     ("Collapse all", Action::CollapseAll),
                     ("Expand all", Action::ExpandAll),
                 ] {
-                    if ui.button(label).clicked() {
+                    if action.help(ui.button(label)).clicked() {
                         actions.push(action);
                     }
                 }
@@ -1855,7 +2016,7 @@ impl App {
                             ("Next", Action::Next),
                             ("Previous", Action::Previous),
                         ] {
-                            if ui.button(label).clicked() {
+                            if action.help(ui.button(label)).clicked() {
                                 actions.push(action);
                             }
                         }
@@ -1892,7 +2053,7 @@ impl App {
                                 ("Replace all", Action::ReplaceAll),
                                 ("Replace", Action::ReplaceNext),
                             ] {
-                                if ui.button(label).clicked() {
+                                if action.help(ui.button(label)).clicked() {
                                     actions.push(action);
                                 }
                             }

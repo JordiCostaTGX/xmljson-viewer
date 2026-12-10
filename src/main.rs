@@ -1,9 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod archive;
+mod autoscroll;
 mod diagnostics;
 mod document;
 mod editor;
+mod fold;
 mod settings;
 mod single_instance;
 mod syntax;
