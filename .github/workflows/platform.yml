@@ -63,7 +63,7 @@ jobs:
         run: |
           $dir = "dist/$env:ARTIFACT"
           New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item target/release/xmljson-viewer.exe, README.md, resources/icon-provenance.txt $dir
+          Copy-Item target/release/xmljson-viewer.exe, README.md $dir
           Compress-Archive -Path $dir -DestinationPath "dist/$env:ARTIFACT.zip"
 
       - name: Package (Linux/macOS)
@@ -75,7 +75,7 @@ jobs:
           mkdir -p "$dir/bin" "$dir/resources"
           cp target/release/xmljson-viewer "$dir/bin/"
           cp README.md install.sh xmljson-viewer.desktop "$dir/"
-          cp resources/visor-mascot.png resources/icon-provenance.txt "$dir/resources/"
+          cp resources/visor-mascot.png "$dir/resources/"
           tar -C dist -czf "dist/$ARTIFACT.tar.gz" "$ARTIFACT"
 
       - uses: actions/upload-artifact@v4

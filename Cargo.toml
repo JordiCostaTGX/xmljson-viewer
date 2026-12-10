@@ -1,12 +1,12 @@
 [package]
 name = "xmljson-viewer"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 description = "Cross-platform XML/JSON editor with a lazy tree"
 include = [
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/install.sh",
     "/build.rs", "/xmljson-viewer.desktop", "/src/*.rs",
-    "/resources/icon-provenance.txt", "/resources/visor-mascot.png",
+    "/resources/visor-mascot.png",
     "/tools/*.py",
 ]
 

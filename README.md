@@ -368,11 +368,7 @@ to make it discoverable.
 
 The application ID is **`io.github.xmljsonviewer.Viewer`**. The icon is
 embedded in the Windows executable and also installed as a PNG for desktop
-launchers. See `resources/icon-provenance.txt` for its provenance and
-licensing caveat. No third-party license for the supplied image has been
-independently verified; embedding it does not establish rights to
-redistribute it. A project license has not been selected yet. Choose a
-license and confirm the image's redistribution rights before publishing.
+launchers. A project license has not been selected yet.
 
 ## Validation
 

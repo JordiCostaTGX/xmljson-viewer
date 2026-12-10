@@ -28,7 +28,6 @@ install -d "$destination/bin"
 install -m 755 "$binary" "$destination/bin/xmljson-viewer"
 install -m 644 README.md "$destination/README.md"
 install -m 644 resources/visor-mascot.png "$destination/visor-mascot.png"
-install -m 644 resources/icon-provenance.txt "$destination/icon-provenance.txt"
 # Quote spaces; reject paths incompatible with desktop Exec processing above.
 python3 - "$destination" <<'PY'
 from pathlib import Path
