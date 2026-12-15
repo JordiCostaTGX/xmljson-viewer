@@ -124,7 +124,9 @@ SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
 ## Features
 
 - Independent tabs, undo/redo, line numbers, syntax colors (JSON and XML),
-  cursor position, and a resizable tree panel whose width is remembered.
+  cursor position, and a resizable tree panel. Drag the divider to set its
+  width (160–1200 points, default 400). The viewer remembers it across
+  restarts and temporarily narrows the tree to keep the editor visible.
   Middle-click a tab's name to close it, like **Close tab** (a tab with
   unsaved edits asks first).
 - Hover over a main-menu command or a bottom-bar button for a description and
@@ -316,8 +318,9 @@ the top of the tree panel; a stale tree is disabled until it matches the
 current text.
 
 XML formatting preserves comments, CDATA, declarations, and prefixes.
-Documents containing mixed text and elements are left unchanged rather
-than introducing whitespace that changes their values. Decode handles
+When text and elements are mixed, `Ctrl+I` preserves the spaces around
+inline tags while indenting the rest of the document. This also works
+after decoding and editing XML inside `auditData`. Decode handles
 common escaping layers without Python's `unicode_escape` transformation,
 which can corrupt Unicode.
 
