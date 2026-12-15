@@ -510,31 +510,42 @@ pub fn format(text: &str, kind: Kind) -> Result<String, String> {
         }
         Kind::Xml => {
             let document = parse(Arc::from(text), kind, || false)?;
-            // Adding whitespace to mixed content changes its value. Preserve such documents.
-            if document.nodes.iter().any(|node| {
-                let mut elements = false;
-                let mut text = false;
-                for &id in node.children.iter() {
-                    if document.nodes[id].structural {
-                        elements = true;
-                    } else {
-                        text = true;
-                    }
-                }
-                elements && text
-            }) {
-                return Ok(text.into());
-            }
+            // Nodes are in reader order. Only direct text or CDATA prevents adding
+            // whitespace: an element inside postData:[...] can still indent its children.
+            let mut elements = document.nodes.iter().filter(|node| node.structural);
+            let mut inline = Vec::new();
             let mut reader = Reader::from_str(text);
-            let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
+            let mut writer = Writer::new(Vec::with_capacity(text.len()));
             loop {
                 let event = reader.read_event().map_err(|e| format!("XML: {e}"))?;
+                let preserve = inline.last() == Some(&true);
                 match event {
                     Event::Eof => break,
-                    Event::Text(ref t)
-                        if t.unescape().map_err(|e| e.to_string())?.trim().is_empty() => {}
-                    other => writer.write_event(other).map_err(|e| e.to_string())?,
+                    Event::Text(_) if !preserve => continue,
+                    Event::End(_) => {
+                        inline.pop().ok_or("XML: closing tag without opening tag")?;
+                    }
+                    _ => {}
                 }
+                if !preserve && !writer.get_ref().is_empty() {
+                    writer.get_mut().push(b'\n');
+                    writer
+                        .get_mut()
+                        .extend(std::iter::repeat_n(b' ', inline.len() * 2));
+                }
+                if matches!(event, Event::Start(_) | Event::Empty(_)) {
+                    let node = elements
+                        .next()
+                        .ok_or("XML: missing element during formatting")?;
+                    if matches!(event, Event::Start(_)) {
+                        inline.push(
+                            node.children
+                                .iter()
+                                .any(|&id| !document.nodes[id].structural),
+                        );
+                    }
+                }
+                writer.write_event(event).map_err(|e| e.to_string())?;
             }
             String::from_utf8(writer.into_inner()).map_err(|e| e.to_string())
         }
@@ -570,14 +581,14 @@ fn write_decoded_xml(
             Event::Text(text) => {
                 let decoded = text.unescape().map_err(|e| e.to_string())?;
                 if let Some((prefix, payload, suffix)) = embedded_xml(&decoded)
-                    && let Ok(formatted) = format(payload, Kind::Xml)
+                    && parse(Arc::from(payload), Kind::Xml, || false).is_ok()
                 {
                     if !prefix.is_empty() {
                         writer
                             .write_event(Event::Text(BytesText::new(prefix)))
                             .map_err(|e| e.to_string())?;
                     }
-                    write_decoded_xml(writer, &formatted, depth + 1)?;
+                    write_decoded_xml(writer, payload, depth + 1)?;
                     if !suffix.is_empty() {
                         writer
                             .write_event(Event::Text(BytesText::new(suffix)))
@@ -598,7 +609,8 @@ fn write_decoded_xml(
 }
 
 fn decode_embedded_xml(raw: &str) -> Result<Option<String>, String> {
-    let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
+    // Indent only after the decoded selection is back in its document.
+    let mut writer = Writer::new(Vec::new());
     if !write_decoded_xml(&mut writer, raw, 0)? {
         return Ok(None);
     }
@@ -808,6 +820,18 @@ mod tests {
         assert!(formatted.contains("<!--keep-->"));
         assert!(formatted.contains("p:x"));
         parsed(&formatted, Kind::Xml);
+    }
+
+    #[test]
+    fn formatting_xml_preserves_inline_boundaries_but_indents_other_elements() {
+        let mixed = "<p>é <b/>  <i/> &amp; <!--keep-->x<![CDATA[ y ]]></p>";
+        let xml = format!("<root><a/>{mixed}<s><item/></s></root>");
+        let formatted = format(&xml, Kind::Xml).unwrap();
+        assert_eq!(
+            formatted,
+            format!("<root>\n  <a/>\n  {mixed}\n  <s>\n    <item/>\n  </s>\n</root>")
+        );
+        assert_eq!(format(&formatted, Kind::Xml).unwrap(), formatted);
     }
 
     #[test]

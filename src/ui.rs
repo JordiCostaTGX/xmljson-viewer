@@ -31,6 +31,8 @@ const DEBOUNCE: Duration = Duration::from_millis(350);
 const SEARCH_ID: &str = "search-input";
 const REPLACE_ID: &str = "replace-input";
 const TREE_MIN_WIDTH: f32 = 160.0;
+const TREE_MAX_WIDTH: f32 = 3.0 * settings::DEFAULT_TREE_WIDTH;
+const EDITOR_MIN_WIDTH: f32 = 160.0;
 
 #[cfg(target_os = "windows")]
 fn set_native_titlebar(
@@ -673,7 +675,6 @@ pub struct App {
     quit_after_save: bool,
     title: String,
     tree_width: f32,
-    tree_resized: bool,
     open_files_in_new_window: bool,
     persist_settings: bool,
     theme: Theme,
@@ -743,7 +744,6 @@ impl App {
             quit_after_save: false,
             title: String::new(),
             tree_width: settings::DEFAULT_TREE_WIDTH,
-            tree_resized: false,
             open_files_in_new_window: false,
             persist_settings: false,
             theme: Theme::default(),
@@ -760,7 +760,7 @@ impl App {
     }
 
     fn apply_settings(&mut self, settings: Settings) {
-        self.tree_width = settings.tree_width.max(TREE_MIN_WIDTH);
+        self.tree_width = settings.tree_width.clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH);
         self.open_files_in_new_window = settings.open_files_in_new_window;
         self.search_case_sensitive = settings.search_case_sensitive;
         self.decode_on_open = settings.decode_on_open;
@@ -2076,13 +2076,17 @@ impl App {
 
         let tab = &mut self.tabs[self.active];
         let current = tab.tree_current();
-        let pointer_down = ctx.input(|input| input.pointer.any_down());
+        let available = ui.available_width();
+        let max_width = (available - EDITOR_MIN_WIDTH.min(available / 2.0)).min(TREE_MAX_WIDTH);
         let panel = egui::Panel::left("tree")
             .resizable(true)
             .default_size(self.tree_width)
             .min_size(TREE_MIN_WIDTH)
+            .max_size(max_width)
             .frame(egui::Frame::NONE.fill(palette.background))
             .show(ui, |ui| {
+                // An empty or still-loading tree has no rows to fill the panel.
+                ui.take_available_width();
                 if let Some(error) = &tab.parse_error
                     && tab.editor.len_chars() > 0
                 {
@@ -2110,17 +2114,16 @@ impl App {
                 }
             });
         let width = panel.response.rect.width();
-        if (width - self.tree_width).abs() > 0.5 {
+        if ctx.drag_stopped_id().is_some() && (width - self.tree_width.min(max_width)).abs() > 0.5 {
             self.tree_width = width;
-            // Only user drags are remembered, not clamping by a small window.
-            self.tree_resized |= pointer_down;
-        }
-        if self.tree_resized && !pointer_down {
-            self.tree_resized = false;
             if self.persist_settings {
-                let width = self.tree_width;
                 settings::update(|settings| settings.tree_width = width);
             }
+        }
+        if self.tree_width > max_width {
+            // Don't let egui's cached, temporarily clamped size override the preference.
+            let id = ui.make_persistent_id("tree");
+            ui.data_mut(|data| data.remove::<egui::containers::PanelState>(id));
         }
         let focus = self.dialog.is_none() && std::mem::take(&mut self.focus_editor);
         egui::CentralPanel::default()

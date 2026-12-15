@@ -377,6 +377,55 @@ fn decode_without_selection_structures_xml_document() {
 }
 
 #[test]
+fn format_after_decoding_audit_data_reindents_the_edited_trace() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    load(
+        &mut app,
+        0,
+        "<audit><auditData><RQ>postData:[&lt;?xml version=\"1.0\"?&gt;&lt;r&gt;&lt;id&gt;1&lt;/id&gt;&lt;/r&gt;]</RQ></auditData></audit>",
+        Kind::Xml,
+    );
+    let format = |screen: &mut HoverSession, app: &mut App| {
+        screen.frame(
+            app,
+            vec![egui::Event::Key {
+                key: Key::I,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+            }],
+        );
+        wait(app, |app| {
+            app.tabs[0].status.starts_with("Document formatted")
+        });
+    };
+    format(&mut screen, &mut app);
+    assert!(
+        app.tabs[0]
+            .editor
+            .text()
+            .contains("\n  <auditData>\n    <RQ>")
+    );
+    screen.click(&mut app, "Decode");
+    wait(&mut app, |app| {
+        app.tabs[0].editor.text().contains("<id>1</id>")
+    });
+
+    let editor = &mut app.tabs[0].editor;
+    let decoded = editor.text();
+    let expected = "<audit>\n  <auditData>\n    <RQ>postData:[<r>\n        <id>1</id>\n      </r>]</RQ>\n  </auditData>\n</audit>";
+    assert_eq!(decoded, expected);
+    let start = decoded.find("<r>").unwrap();
+    let end = decoded.find("</r>").unwrap() + "</r>".len();
+    editor.replace(start..end, "<r><id>2</id></r>");
+    screen.frame(&mut app, vec![]);
+    format(&mut screen, &mut app);
+    assert_eq!(app.tabs[0].editor.text(), expected.replace(">1<", ">2<"));
+}
+
+#[test]
 fn save_all_and_quit_saves_every_modified_tab_before_closing() {
     let ctx = egui::Context::default();
     let mut app = App::new(None);
@@ -574,19 +623,24 @@ fn find_text(output: &egui::FullOutput, wanted: &str) -> Option<Rect> {
 struct HoverSession {
     ctx: egui::Context,
     time: f64,
+    width: f32,
 }
 
 impl HoverSession {
     fn new() -> Self {
         let ctx = egui::Context::default();
         ctx.set_os(egui::os::OperatingSystem::Windows);
-        Self { ctx, time: 0.0 }
+        Self {
+            ctx,
+            time: 0.0,
+            width: 1280.0,
+        }
     }
 
     fn frame(&mut self, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
         self.time += 0.1;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 800.0))),
             time: Some(self.time),
             events,
             ..Default::default()
@@ -644,6 +698,62 @@ impl HoverSession {
                 modifiers: Modifiers::NONE,
             }],
         );
+    }
+}
+
+#[test]
+fn tree_divider_restores_saved_width_even_when_starting_empty_or_narrow() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    app.apply_settings(Settings {
+        tree_width: 720.0,
+        ..Settings::default()
+    });
+    app.persist_settings = false;
+    for (width, expected) in [(1280.0, 720.0), (480.0, 320.0), (1280.0, 720.0)] {
+        screen.width = width;
+        for _ in 0..3 {
+            screen.frame(&mut app, vec![]);
+        }
+        let tree = screen
+            .ctx
+            .read_response(Id::unique(("tree", app.tabs[0].id)))
+            .unwrap();
+        assert!(
+            (tree.rect.right() - expected).abs() <= 1.0,
+            "{:?}",
+            tree.rect
+        );
+        assert_eq!(app.tree_width, 720.0);
+    }
+}
+
+#[test]
+fn tree_divider_remembers_drag_within_limits() {
+    let mut screen = HoverSession::new();
+    screen.width = 1600.0;
+    let mut app = App::new(None);
+    load(&mut app, 0, "<root/>", Kind::Xml);
+    for _ in 0..3 {
+        screen.frame(&mut app, vec![]);
+    }
+    for (target, expected) in [(1500.0, 1200.0), (80.0, 160.0), (610.0, 610.0)] {
+        let from = egui::pos2(app.tree_width - 2.0, 200.0);
+        let to = egui::pos2(target, 200.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        screen.frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(from), button(from, true)],
+        );
+        screen.frame(&mut app, vec![egui::Event::PointerMoved(to)]);
+        screen.frame(&mut app, vec![button(to, false)]);
+        screen.frame(&mut app, vec![]);
+        assert_eq!(app.tree_width, expected);
     }
 }
 
