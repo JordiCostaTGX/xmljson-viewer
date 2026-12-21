@@ -14,8 +14,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -674,6 +674,7 @@ pub struct App {
     closing: bool,
     quit_after_save: bool,
     title: String,
+    graphics: String,
     tree_width: f32,
     open_files_in_new_window: bool,
     persist_settings: bool,
@@ -743,6 +744,7 @@ impl App {
             closing: false,
             quit_after_save: false,
             title: String::new(),
+            graphics: String::new(),
             tree_width: settings::DEFAULT_TREE_WIDTH,
             open_files_in_new_window: false,
             persist_settings: false,
@@ -1886,7 +1888,10 @@ impl App {
                     }
                 });
                 ui.menu_button("Help", |ui| {
-                    ui.label(format!("{APP_TITLE} {CURRENT_VERSION}"));
+                    ui.menu_button("About", |ui| {
+                        ui.label(format!("{APP_TITLE} {CURRENT_VERSION}"));
+                        ui.label(format!("Graphics: {}", self.graphics));
+                    });
                     if Action::CheckForUpdates
                         .help(ui.button("Check for updates"))
                         .clicked()
@@ -2374,15 +2379,17 @@ pub fn run(
 ) -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../resources/visor-mascot.png"))
         .expect("Embedded viewer icon must be a valid PNG");
-    let previous_crash = crate::diagnostics::previous_graphics_init_failure();
+    let mut startup = crate::diagnostics::graphics_startup();
+    let previous_crash = startup.as_ref().and_then(|state| state.previous_failure());
     if let Some(failed) = &previous_crash {
         crate::diagnostics::record(&format!(
             "Previous launch did not finish graphics initialization ({failed}); prioritizing fallback renderer"
         ));
     }
-    let remembered = (choice == RendererChoice::Auto)
-        .then(crate::diagnostics::remembered_renderer)
-        .flatten();
+    let remembered = startup
+        .as_ref()
+        .filter(|_| choice == RendererChoice::Auto && previous_crash.is_none())
+        .and_then(|state| state.remembered_renderer());
     if let Some(renderer) = &remembered {
         crate::diagnostics::record(&format!("Last working graphics backend: {renderer}"));
     }
@@ -2392,7 +2399,7 @@ pub fn run(
         remembered.as_deref(),
         cfg!(target_os = "windows"),
     );
-    let requests = Arc::new(Mutex::new(Some(requests)));
+    let mut requests = Some(requests);
     let settings = settings::load();
     let mut last_error: Option<eframe::Error> = None;
 
@@ -2403,37 +2410,44 @@ pub fn run(
             plan.len(),
             attempt.description()
         ));
-        crate::diagnostics::mark_graphics_init_started(attempt.id());
+        if let Some(state) = &startup {
+            state.start(attempt.id());
+        }
 
         let options = native_options(icon.clone(), attempt);
-        let files_for_attempt = files.clone();
-        let requests_for_attempt = requests.clone();
-        let settings_for_attempt = settings.clone();
-        let initialized = Arc::new(AtomicBool::new(false));
-        let initialized_flag = initialized.clone();
-
         let result = eframe::run_native(
             APP_TITLE,
             options,
-            Box::new(move |creation| {
-                crate::diagnostics::mark_graphics_init_succeeded();
-                if choice == RendererChoice::Auto {
-                    crate::diagnostics::remember_renderer(attempt.id());
+            Box::new(|creation| {
+                // Release the startup lock now, not when the window closes.
+                if let Some(state) = startup.take()
+                    && choice == RendererChoice::Auto
+                {
+                    state.remember(attempt.id());
                 }
-                initialized_flag.store(true, Ordering::Relaxed);
                 crate::diagnostics::record(&format!(
                     "Window and graphics context created ({}); initializing editor",
                     attempt.description()
                 ));
                 let mut app = App::new(Some(creation.egui_ctx.clone()));
+                app.graphics = match &creation.wgpu_render_state {
+                    Some(state) => {
+                        let info = state.adapter.get_info();
+                        format!(
+                            "{:?} / {} ({:?})",
+                            info.backend, info.name, info.device_type
+                        )
+                    }
+                    None => "OpenGL (glow)".into(),
+                };
                 let update_due = crate::update::should_check(
-                    settings_for_attempt.check_for_updates,
-                    settings_for_attempt.last_update_check,
+                    settings.check_for_updates,
+                    settings.last_update_check,
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |elapsed| elapsed.as_secs()),
                 );
-                app.apply_settings(settings_for_attempt);
+                app.apply_settings(settings.clone());
                 if update_due {
                     app.start_update_check(false);
                 }
@@ -2442,12 +2456,9 @@ pub fn run(
                 #[cfg(target_os = "windows")]
                 set_native_titlebar(creation, app.theme.palette());
                 app.applied_theme = Some(app.theme);
-                app.open_requests = requests_for_attempt
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| guard.take());
-                for path in files_for_attempt {
-                    app.open(path);
+                app.open_requests = requests.take();
+                for path in &files {
+                    app.open(path.clone());
                 }
                 crate::diagnostics::record("Editor initialized");
                 Ok(Box::new(app))
@@ -2455,19 +2466,15 @@ pub fn run(
         );
 
         match result {
-            Ok(()) => {
-                crate::diagnostics::mark_graphics_init_succeeded();
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(error) => {
                 crate::diagnostics::record(&format!(
                     "Graphics backend {} failed: {error}",
                     attempt.description()
                 ));
-                if initialized.load(Ordering::Relaxed) {
+                if requests.is_none() {
                     return Err(error);
                 }
-                crate::diagnostics::mark_graphics_init_succeeded();
                 last_error = Some(error);
             }
         }
