@@ -1054,82 +1054,69 @@ fn renders_frames_headless() {
 }
 
 #[test]
-fn startup_plan_orders_dx12_glow_and_software_fallbacks() {
+fn startup_plan_tries_hardware_before_software_even_after_an_interrupted_launch() {
+    use StartupAttempt::*;
+    let auto = RendererChoice::Auto;
     assert_eq!(
-        startup_plan(RendererChoice::Auto, None, None, true),
-        vec![
-            StartupAttempt::WgpuDx12,
-            StartupAttempt::Glow,
-            StartupAttempt::WgpuSoftware,
-        ]
+        startup_plan(auto, &[], true),
+        [WgpuDx12, Glow, WgpuSoftware]
     );
     assert_eq!(
-        startup_plan(RendererChoice::Auto, Some("wgpu-dx12"), None, true),
-        vec![
-            StartupAttempt::Glow,
-            StartupAttempt::WgpuSoftware,
-            StartupAttempt::WgpuDx12,
-        ]
+        startup_plan(auto, &[], false),
+        [WgpuDefault, Glow, WgpuSoftware]
     );
     assert_eq!(
-        startup_plan(RendererChoice::Auto, Some("glow"), None, true),
-        vec![
-            StartupAttempt::WgpuSoftware,
-            StartupAttempt::WgpuDx12,
-            StartupAttempt::Glow,
-        ]
+        startup_plan(auto, &["wgpu-dx12".into()], true),
+        [Glow, WgpuSoftware]
     );
     assert_eq!(
-        startup_plan(RendererChoice::Auto, None, None, false),
-        vec![StartupAttempt::WgpuDefault, StartupAttempt::Glow]
+        startup_plan(auto, &["glow".into()], true),
+        [WgpuDx12, WgpuSoftware]
     );
+    let failed = ["wgpu-dx12".into(), "glow".into()];
+    assert_eq!(startup_plan(auto, &failed, true), [WgpuSoftware]);
     assert_eq!(
-        startup_plan(RendererChoice::Glow, None, None, true),
-        vec![StartupAttempt::Glow]
+        startup_plan(RendererChoice::WgpuDx12, &failed, true),
+        [WgpuDx12]
     );
+    assert_eq!(startup_plan(RendererChoice::Glow, &failed, true), [Glow]);
     assert_eq!(
-        startup_plan(RendererChoice::WgpuSoftware, None, None, true),
-        vec![StartupAttempt::WgpuSoftware]
+        startup_plan(RendererChoice::WgpuSoftware, &[], true),
+        [WgpuSoftware]
     );
 }
 
 #[test]
-fn startup_plan_keeps_last_working_backend_after_a_crash_fallback() {
+fn startup_plan_cannot_select_a_cpu_during_the_automatic_gpu_attempt() {
+    use eframe::wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+    for attempt in [StartupAttempt::WgpuDx12, StartupAttempt::WgpuDefault] {
+        let hardware = attempt.adapter_policy(RendererChoice::Auto);
+        assert!(hardware.rank(Cpu).is_none());
+        assert!(hardware.rank(IntegratedGpu).is_some());
+        assert!(hardware.rank(DiscreteGpu).is_some());
+        assert!(hardware.rank(VirtualGpu).is_some());
+        assert!(hardware.rank(Other).is_none());
+    }
+    let software = StartupAttempt::WgpuSoftware.adapter_policy(RendererChoice::Auto);
+    assert!(software.rank(Cpu).is_some());
+    assert!(software.rank(IntegratedGpu).is_none());
+    assert!(software.rank(DiscreteGpu).is_none());
+    let forced = StartupAttempt::WgpuDx12.adapter_policy(RendererChoice::WgpuDx12);
+    assert!(forced.rank(DiscreteGpu).unwrap() < forced.rank(Cpu).unwrap());
+}
+
+#[test]
+fn automatic_opengl_fallback_requires_hardware_acceleration() {
+    let icon = eframe::egui::IconData::default();
+    let automatic = native_options(icon.clone(), StartupAttempt::Glow, RendererChoice::Auto);
     assert_eq!(
-        startup_plan(RendererChoice::Auto, None, Some("glow"), true),
-        vec![
-            StartupAttempt::Glow,
-            StartupAttempt::WgpuDx12,
-            StartupAttempt::WgpuSoftware,
-        ]
+        automatic.glow_options.hardware_acceleration,
+        eframe::egui_glow::HardwareAcceleration::Required
     );
+    let explicit = native_options(icon, StartupAttempt::Glow, RendererChoice::Glow);
     assert_eq!(
-        startup_plan(RendererChoice::Auto, None, Some("wgpu-software"), true),
-        vec![
-            StartupAttempt::WgpuSoftware,
-            StartupAttempt::WgpuDx12,
-            StartupAttempt::Glow,
-        ]
-    );
-    assert_eq!(
-        startup_plan(RendererChoice::Auto, Some("glow"), Some("glow"), true),
-        vec![
-            StartupAttempt::WgpuSoftware,
-            StartupAttempt::WgpuDx12,
-            StartupAttempt::Glow,
-        ]
-    );
-    assert_eq!(
-        startup_plan(RendererChoice::Auto, None, Some("unknown"), true),
-        vec![
-            StartupAttempt::WgpuDx12,
-            StartupAttempt::Glow,
-            StartupAttempt::WgpuSoftware,
-        ]
-    );
-    assert_eq!(
-        startup_plan(RendererChoice::WgpuDx12, None, Some("glow"), true),
-        vec![StartupAttempt::WgpuDx12]
+        explicit.glow_options.hardware_acceleration,
+        eframe::egui_glow::HardwareAcceleration::Preferred
     );
 }
 
