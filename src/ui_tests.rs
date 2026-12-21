@@ -951,6 +951,33 @@ fn shared_shortcuts_keep_aliases_precedence_and_focus_rules() {
 }
 
 #[test]
+fn plus_opens_an_active_empty_tab_even_when_the_tab_bar_overflows() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    let close = screen.position(&mut app, "×");
+    let plus = screen.position(&mut app, "+");
+    assert!(plus.x > close.x && plus.x < 2.0 * close.x);
+
+    screen.width = 480.0;
+    for _ in 0..8 {
+        app.new_tab();
+    }
+    for (index, tab) in app.tabs.iter_mut().enumerate() {
+        tab.untitled_name = format!("Document {index}");
+    }
+    app.active = 0;
+    app.tabs[0].editor.replace(0..0, "{}");
+    let count = app.tabs.len();
+    screen.click(&mut app, "+");
+    assert_eq!(app.tabs.len(), count + 1);
+    assert_eq!(app.active, count);
+    assert_eq!(app.tabs[count].editor.len_chars(), 0);
+    assert_eq!(app.tabs[0].editor.len_chars(), 2);
+    let new_tab = screen.position(&mut app, "Untitled");
+    assert!(new_tab.x > 0.0 && new_tab.x < screen.position(&mut app, "+").x);
+}
+
+#[test]
 fn middle_clicking_a_tab_closes_it_and_asks_first_when_it_has_changes() {
     let ctx = egui::Context::default();
     let mut app = App::new(Some(ctx.clone()));

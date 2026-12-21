@@ -1991,10 +1991,13 @@ impl App {
                     }
                 });
             });
-            egui::ScrollArea::horizontal()
-                .id_salt("tabs")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
+                let side = ui.spacing().interact_size.y;
+                egui::ScrollArea::horizontal()
+                    .id_salt("tabs")
+                    .animated(false)
+                    .max_width(ui.available_width() - side - ui.spacing().item_spacing.x)
+                    .show(ui, |ui| {
                         for (index, tab) in self.tabs.iter().enumerate() {
                             let label =
                                 format!("{}{}", tab.title(), if tab.dirty { " *" } else { "" });
@@ -2018,13 +2021,21 @@ impl App {
                                     actions.push(Action::Close(tab.id));
                                 }
                             });
-                            if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                            let close = ui.small_button("×").on_hover_text("Close tab");
+                            if self.focus_editor && index == self.active {
+                                ui.scroll_to_rect(response.rect.union(close.rect), None);
+                            }
+                            if close.clicked() {
                                 actions.push(Action::Close(tab.id));
                             }
                             ui.separator();
                         }
                     });
-                });
+                let new_tab = ui.add_sized([side, side], egui::Button::new("+"));
+                if Action::New.help(new_tab).clicked() {
+                    actions.push(Action::New);
+                }
+            });
         });
 
         if let Some(release) = self.update_available.clone()
