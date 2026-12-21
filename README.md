@@ -86,27 +86,23 @@ manually.
 
 ### Graphics backend compatibility (Windows & older PCs)
 
-On Windows, the viewer defaults to DirectX 12 (`wgpu` with `LowPower` adapter
-selection and automatic fallback to Microsoft WARP software rendering) instead
-of probing Vulkan and WGL simultaneously, which avoids native driver crashes on
-some Intel/hybrid GPUs. If DirectX 12 initialization fails — or if the previous
-launch crashed natively during graphics setup — the viewer automatically falls
-back to OpenGL (`glow`) and then software (`WARP`) rendering for older PCs,
-VMs, and RDP sessions.
+Automatic startup tries a GPU first (DirectX 12 on Windows, the native `wgpu`
+backends elsewhere), then OpenGL (`glow`), then a software adapter such as
+Microsoft WARP. A temporary software fallback, for example during a remote
+desktop session, does not become the default. Older saved renderer preferences
+are ignored without requiring any log history or manual cleanup.
 
-A native driver crash ends the process before the viewer can react, so the
-launch on which it happens closes without a dialog; the next launch starts
-with a fallback renderer. The last backend that worked is stored in
-`graphics-renderer` next to `startup.log` and tried first on later launches,
-so an affected PC does not crash again on every other start. Delete that file
-to return to the default order.
+If a driver interrupts startup before the graphics context is ready, the next
+launch skips that backend. These exclusions are stored in `graphics-renderer`
+next to `startup.log`. After a driver update, a successful manual retry clears
+the corresponding exclusion. To reset all exclusions, close every viewer
+window and rename `graphics-renderer` to `graphics-renderer.bak`.
 
 **Help › About** shows the active graphics backend and, for wgpu, the
-adapter and device type. `Cpu` means software rendering. Windows opened
-together wait only for graphics initialization, not for the other window to
-close. If an older version saved a fallback while another window was still
-starting, the viewer retries DX12 when the startup log confirms that the
-overlapping DX12 launch succeeded on a GPU. A real crash still takes priority.
+adapter and device type. `Cpu` means software rendering even if the backend
+says `Dx12`. `IntegratedGpu` and `DiscreteGpu` indicate hardware rendering.
+Windows opened together wait only for graphics initialization, not for the
+other window to close.
 
 You can also force a specific backend via command-line flag or
 `XMLJSON_RENDERER` (`auto`, `wgpu`, `dx12`, `software`, `gl`). Forced
@@ -114,7 +110,7 @@ backends are not remembered:
 
 ```sh
 xmljson-viewer --gl        # Force OpenGL (glow)
-xmljson-viewer --dx12      # Force DirectX 12 (wgpu)
+xmljson-viewer --dx12      # Force DirectX 12 (prefers a GPU, allows WARP)
 xmljson-viewer --software  # Force software rendering (WARP)
 ```
 

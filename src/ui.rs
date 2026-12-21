@@ -2276,17 +2276,25 @@ impl StartupAttempt {
     fn description(self) -> &'static str {
         match self {
             Self::WgpuDefault => "wgpu (default)",
-            Self::WgpuDx12 => "wgpu (DX12 / WARP fallback)",
-            Self::WgpuSoftware => "wgpu (software / WARP)",
+            Self::WgpuDx12 => "wgpu (DX12)",
+            Self::WgpuSoftware => "wgpu (software)",
             Self::Glow => "OpenGL (glow)",
+        }
+    }
+
+    fn adapter_policy(self, choice: RendererChoice) -> AdapterPolicy {
+        // In automatic mode a CPU adapter must not preempt the OpenGL attempt.
+        match (self, choice) {
+            (Self::WgpuSoftware, _) => AdapterPolicy::SoftwareOnly,
+            (_, RendererChoice::Auto) => AdapterPolicy::HardwareOnly,
+            _ => AdapterPolicy::PreferHardware,
         }
     }
 }
 
 fn startup_plan(
     choice: RendererChoice,
-    previous_crash: Option<&str>,
-    remembered: Option<&str>,
+    failed: &[String],
     is_windows: bool,
 ) -> Vec<StartupAttempt> {
     match choice {
@@ -2296,67 +2304,55 @@ fn startup_plan(
         RendererChoice::Glow => return vec![StartupAttempt::Glow],
         RendererChoice::Auto => {}
     }
-    let mut plan = if is_windows {
-        match previous_crash {
-            Some("wgpu-dx12") | Some("wgpu") => vec![
-                StartupAttempt::Glow,
-                StartupAttempt::WgpuSoftware,
-                StartupAttempt::WgpuDx12,
-            ],
-            Some("glow") => vec![
-                StartupAttempt::WgpuSoftware,
-                StartupAttempt::WgpuDx12,
-                StartupAttempt::Glow,
-            ],
-            _ => vec![
-                StartupAttempt::WgpuDx12,
-                StartupAttempt::Glow,
-                StartupAttempt::WgpuSoftware,
-            ],
-        }
+    let gpu = if is_windows {
+        StartupAttempt::WgpuDx12
     } else {
-        match previous_crash {
-            Some("wgpu") => vec![StartupAttempt::Glow, StartupAttempt::WgpuDefault],
-            _ => vec![StartupAttempt::WgpuDefault, StartupAttempt::Glow],
-        }
+        StartupAttempt::WgpuDefault
     };
-    // A native driver crash cannot be retried in-process, so keep starting with what worked.
-    if previous_crash.is_none()
-        && let Some(index) = plan
-            .iter()
-            .position(|attempt| Some(attempt.id()) == remembered)
-    {
-        let attempt = plan.remove(index);
-        plan.insert(0, attempt);
+    [gpu, StartupAttempt::Glow, StartupAttempt::WgpuSoftware]
+        .into_iter()
+        .filter(|attempt| !failed.iter().any(|id| id == attempt.id()))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdapterPolicy {
+    HardwareOnly,
+    PreferHardware,
+    SoftwareOnly,
+}
+
+impl AdapterPolicy {
+    fn rank(self, device: eframe::wgpu::DeviceType) -> Option<u8> {
+        use eframe::wgpu::DeviceType;
+        match device {
+            DeviceType::Cpu if self == Self::HardwareOnly => None,
+            DeviceType::Cpu => Some(4),
+            DeviceType::Other if self == Self::HardwareOnly => None,
+            _ if self == Self::SoftwareOnly => None,
+            DeviceType::IntegratedGpu => Some(0),
+            DeviceType::DiscreteGpu => Some(1),
+            DeviceType::VirtualGpu => Some(2),
+            DeviceType::Other => Some(3),
+        }
     }
-    plan
 }
 
 fn select_wgpu_adapter(
     adapters: &[eframe::wgpu::Adapter],
     surface: Option<&eframe::wgpu::Surface<'_>>,
-    software_only: bool,
+    policy: AdapterPolicy,
 ) -> Result<eframe::wgpu::Adapter, String> {
-    use eframe::wgpu::DeviceType;
-
     let mut best: Option<(u8, &eframe::wgpu::Adapter)> = None;
     for adapter in adapters {
+        let Some(rank) = policy.rank(adapter.get_info().device_type) else {
+            continue;
+        };
         if let Some(surface) = surface
             && !adapter.is_surface_supported(surface)
         {
             continue;
         }
-        let info = adapter.get_info();
-        if software_only && info.device_type != DeviceType::Cpu {
-            continue;
-        }
-        let rank = match info.device_type {
-            DeviceType::IntegratedGpu => 0,
-            DeviceType::DiscreteGpu => 1,
-            DeviceType::VirtualGpu => 2,
-            DeviceType::Other => 3,
-            DeviceType::Cpu => 4,
-        };
         if best.is_none_or(|(best_rank, _)| rank < best_rank) {
             best = Some((rank, adapter));
         }
@@ -2368,14 +2364,21 @@ fn select_wgpu_adapter(
             info.name, info.backend, info.device_type
         ));
         Ok(adapter.clone())
-    } else if software_only {
-        Err("No compatible software graphics adapter found".into())
     } else {
-        Err("No compatible graphics adapter found".into())
+        Err(match policy {
+            AdapterPolicy::HardwareOnly => "No compatible hardware graphics adapter found",
+            AdapterPolicy::PreferHardware => "No compatible graphics adapter found",
+            AdapterPolicy::SoftwareOnly => "No compatible software graphics adapter found",
+        }
+        .into())
     }
 }
 
-fn native_options(icon: eframe::egui::IconData, attempt: StartupAttempt) -> eframe::NativeOptions {
+fn native_options(
+    icon: eframe::egui::IconData,
+    attempt: StartupAttempt,
+    choice: RendererChoice,
+) -> eframe::NativeOptions {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_TITLE)
@@ -2387,51 +2390,28 @@ fn native_options(icon: eframe::egui::IconData, attempt: StartupAttempt) -> efra
         centered: true,
         ..Default::default()
     };
-    match attempt {
-        StartupAttempt::Glow => {
-            options.renderer = eframe::Renderer::Glow;
+    if attempt == StartupAttempt::Glow {
+        options.renderer = eframe::Renderer::Glow;
+        if choice == RendererChoice::Auto {
+            options.glow_options.hardware_acceleration =
+                eframe::egui_glow::HardwareAcceleration::Required;
         }
-        StartupAttempt::WgpuDefault => {
-            options.renderer = eframe::Renderer::Wgpu;
-            if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
-                options.wgpu_options.wgpu_setup
-            {
-                setup.power_preference = eframe::wgpu::PowerPreference::from_env()
-                    .unwrap_or(eframe::wgpu::PowerPreference::LowPower);
-                setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-                    select_wgpu_adapter(adapters, surface, false)
-                }));
-            }
+        return options;
+    }
+    options.renderer = eframe::Renderer::Wgpu;
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = options.wgpu_options.wgpu_setup
+    {
+        // Avoid probing faulty Vulkan/WGL drivers on Windows, including for WARP.
+        if attempt == StartupAttempt::WgpuDx12
+            || (cfg!(windows) && attempt == StartupAttempt::WgpuSoftware)
+        {
+            setup.instance_descriptor.backends =
+                eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
         }
-        StartupAttempt::WgpuDx12 => {
-            options.renderer = eframe::Renderer::Wgpu;
-            if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
-                options.wgpu_options.wgpu_setup
-            {
-                // On Windows, avoid probing Vulkan/WGL by default because faulty
-                // Vulkan ICDs (e.g. older Intel/hybrid drivers) can cause native
-                // access violations during adapter enumeration.
-                setup.instance_descriptor.backends =
-                    eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
-                setup.power_preference = eframe::wgpu::PowerPreference::from_env()
-                    .unwrap_or(eframe::wgpu::PowerPreference::LowPower);
-                setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-                    select_wgpu_adapter(adapters, surface, false)
-                }));
-            }
-        }
-        StartupAttempt::WgpuSoftware => {
-            options.renderer = eframe::Renderer::Wgpu;
-            if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
-                options.wgpu_options.wgpu_setup
-            {
-                setup.instance_descriptor.backends =
-                    eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
-                setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-                    select_wgpu_adapter(adapters, surface, true)
-                }));
-            }
-        }
+        let policy = attempt.adapter_policy(choice);
+        setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
+            select_wgpu_adapter(adapters, surface, policy)
+        }));
     }
     options
 }
@@ -2444,25 +2424,15 @@ pub fn run(
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../resources/visor-mascot.png"))
         .expect("Embedded viewer icon must be a valid PNG");
     let mut startup = crate::diagnostics::graphics_startup();
-    let previous_crash = startup.as_ref().and_then(|state| state.previous_failure());
-    if let Some(failed) = &previous_crash {
+    let failed = startup
+        .as_ref()
+        .map_or(&[][..], |state| state.failed_renderers());
+    if !failed.is_empty() {
         crate::diagnostics::record(&format!(
-            "Previous launch did not finish graphics initialization ({failed}); prioritizing fallback renderer"
+            "Previously interrupted graphics backends: {failed:?}"
         ));
     }
-    let remembered = startup
-        .as_ref()
-        .filter(|_| choice == RendererChoice::Auto && previous_crash.is_none())
-        .and_then(|state| state.remembered_renderer());
-    if let Some(renderer) = &remembered {
-        crate::diagnostics::record(&format!("Last working graphics backend: {renderer}"));
-    }
-    let plan = startup_plan(
-        choice,
-        previous_crash.as_deref(),
-        remembered.as_deref(),
-        cfg!(target_os = "windows"),
-    );
+    let plan = startup_plan(choice, failed, cfg!(windows));
     let mut requests = Some(requests);
     let settings = settings::load();
     let mut last_error: Option<eframe::Error> = None;
@@ -2478,7 +2448,7 @@ pub fn run(
             state.start(attempt.id());
         }
 
-        let options = native_options(icon.clone(), attempt);
+        let options = native_options(icon.clone(), attempt, choice);
         #[cfg(not(windows))]
         let options = {
             let mut options = options;
@@ -2489,20 +2459,29 @@ pub fn run(
             APP_TITLE,
             options,
             Box::new(|creation| {
-                // Release the startup lock now, not when the window closes.
-                if let Some(state) = startup.take()
-                    && choice == RendererChoice::Auto
-                {
-                    state.remember(attempt.id());
+                let adapter = creation
+                    .wgpu_render_state
+                    .as_ref()
+                    .map(|state| state.adapter.get_info());
+                // Forced DX12 may use WARP. Only a working GPU can clear a GPU crash.
+                if let Some(mut state) = startup.take() {
+                    let active = if adapter
+                        .as_ref()
+                        .is_some_and(|info| info.device_type == eframe::wgpu::DeviceType::Cpu)
+                    {
+                        StartupAttempt::WgpuSoftware
+                    } else {
+                        attempt
+                    };
+                    state.succeeded(active.id(), choice == RendererChoice::Auto);
                 }
                 crate::diagnostics::record(&format!(
                     "Window and graphics context created ({}); initializing editor",
                     attempt.description()
                 ));
                 let mut app = App::new(Some(creation.egui_ctx.clone()));
-                app.graphics = match &creation.wgpu_render_state {
-                    Some(state) => {
-                        let info = state.adapter.get_info();
+                app.graphics = match adapter {
+                    Some(info) => {
                         format!(
                             "{:?} / {} ({:?})",
                             info.backend, info.name, info.device_type
@@ -2555,6 +2534,9 @@ pub fn run(
         }
     }
 
-    Err(last_error
-        .unwrap_or_else(|| eframe::Error::AppCreation(Box::from("No graphics backend succeeded"))))
+    Err(last_error.unwrap_or_else(|| {
+        eframe::Error::AppCreation(Box::from(
+            "All graphics backends were interrupted. Rename graphics-renderer next to startup.log to retry.",
+        ))
+    }))
 }
