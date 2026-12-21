@@ -291,6 +291,7 @@ works. Unlike those actions, document start/end uses Cmd+Home / Cmd+End.
 
 | Gesture                                    | Action                                                  |
 | ------------------------------------------ | ------------------------------------------------------- |
+| Click **+** on the tab bar                 | Open a new empty tab (`Ctrl+T`)                         |
 | Middle-click a tab's name                  | Close it (asks first if it has unsaved edits)           |
 | Right-click a tab                          | Tab menu (**Move to new window**)                       |
 | Middle-click in the editor or the tree     | Autoscroll; click again or press `Escape` to stop       |
