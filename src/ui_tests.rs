@@ -847,21 +847,17 @@ fn menu_and_bottom_bar_tooltips_explain_commands_without_activating_them() {
     assert!(app.tabs[0].editor.can_unfold_all());
     screen.dismiss_menu(&mut app);
 
-    screen.click(&mut app, "Options");
-    let output = screen.hover(&mut app, "Case-sensitive search");
-    assert!(
-        find_text(
-            &output,
-            "Make find and replace distinguish uppercase from lowercase."
-        )
-        .is_some()
-    );
-    assert!(find_text(&output, "No keyboard shortcut").is_some());
-    assert!(app.search_case_sensitive);
-    screen.dismiss_menu(&mut app);
-
     app.search_visible = true;
     app.replace_visible = true;
+    let output = screen.hover(&mut app, "Aa");
+    assert!(find_text(&output, Action::ToggleCaseSensitive.description()).is_some());
+    assert!(find_text(&output, "Shortcut: Alt+C").is_some());
+    assert!(
+        app.search_options.case_sensitive,
+        "hovering does not toggle"
+    );
+    let output = screen.hover(&mut app, "ab");
+    assert!(find_text(&output, "Shortcut: Alt+W").is_some());
     let output = screen.hover(&mut app, "Next");
     assert!(find_text(&output, "Shortcut: F3 / Enter (search field)").is_some());
     let output = screen.hover(&mut app, "Replace");
@@ -933,10 +929,22 @@ fn shared_shortcuts_keep_aliases_precedence_and_focus_rules() {
         );
     }
     assert!(press(&app, Key::Escape, Modifiers::NONE, None).is_empty());
+    assert!(
+        press(&app, Key::W, Modifiers::ALT, None).is_empty(),
+        "search options only toggle while the bar is open"
+    );
     app.search_visible = true;
     assert_eq!(
         press(&app, Key::Escape, Modifiers::NONE, None),
         vec![Action::HideSearch]
+    );
+    assert_eq!(
+        press(&app, Key::C, Modifiers::ALT, Some(SEARCH_ID)),
+        vec![Action::ToggleCaseSensitive]
+    );
+    assert_eq!(
+        press(&app, Key::W, Modifiers::ALT, None),
+        vec![Action::ToggleWholeWord]
     );
     app.dialog = Some(Dialog::Quit);
     assert!(press(&app, Key::T, command, None).is_empty());
@@ -991,6 +999,77 @@ fn middle_clicking_a_tab_closes_it_and_asks_first_when_it_has_changes() {
 }
 
 #[test]
+fn ctrl_f_fills_search_from_the_editor_and_alt_w_matches_whole_words() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    let text = "{\n  \"code\": \"ES\",\n  \"other\": \"ESP\",\n  \"note\": \"ES-AN\"\n}";
+    load(&mut app, 0, text, Kind::Json);
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let ctrl_f = || key(Key::F, Modifiers::CTRL | Modifiers::COMMAND);
+    for _ in 0..3 {
+        screen.frame(&mut app, vec![]);
+    }
+
+    app.tabs[0]
+        .editor
+        .place_cursor(text.find("code").unwrap() + 2);
+    screen.frame(&mut app, vec![ctrl_f()]);
+    assert!(app.search_visible);
+    assert_eq!(app.search_query, "code", "the word at the caret");
+    screen.frame(&mut app, vec![]);
+    screen.frame(&mut app, vec![egui::Event::Text("ES".into())]);
+    assert_eq!(app.search_query, "ES", "typing replaces the filled-in text");
+    assert_eq!(app.tabs[0].editor.match_count(), 3);
+
+    // Windows and macOS also send the Alt+W letter as text; it must not reach the field.
+    screen.frame(
+        &mut app,
+        vec![key(Key::W, Modifiers::ALT), egui::Event::Text("w".into())],
+    );
+    assert!(app.search_options.whole_word);
+    assert_eq!(app.search_query, "ES");
+    screen.frame(&mut app, vec![]);
+    assert_eq!(app.tabs[0].editor.match_count(), 2, "ESP is skipped");
+
+    screen.click(&mut app, "ab");
+    assert!(!app.search_options.whole_word);
+    screen.frame(&mut app, vec![egui::Event::Text("P".into())]);
+    assert_eq!(
+        app.search_query, "ESP",
+        "the field keeps focus after a toggle click"
+    );
+
+    screen.frame(&mut app, vec![ctrl_f()]);
+    assert!(!app.search_visible, "Ctrl+F in the search field closes it");
+
+    let start = text.find("ES-AN").unwrap();
+    screen.frame(&mut app, vec![]);
+    app.tabs[0].editor.select_range(start, start + 5);
+    screen.frame(&mut app, vec![ctrl_f()]);
+    assert!(app.search_visible);
+    assert_eq!(app.search_query, "ES-AN", "the selected text");
+
+    app.focus_editor = true;
+    screen.frame(&mut app, vec![]);
+    app.tabs[0].editor.select_range(0, start);
+    screen.frame(&mut app, vec![ctrl_f()]);
+    assert!(
+        app.search_visible,
+        "Ctrl+F from the editor keeps the bar open"
+    );
+    assert_eq!(
+        app.search_query, "ES-AN",
+        "multi-line selections are not copied"
+    );
+}
+
+#[test]
 fn replace_respects_case_option_and_marks_the_tab_dirty() {
     let mut app = App::new(None);
     load(&mut app, 0, r#"{"Name":"a","name":"b"}"#, Kind::Json);
@@ -998,7 +1077,7 @@ fn replace_respects_case_option_and_marks_the_tab_dirty() {
     app.replace_text = "id".into();
     app.replace(true);
     assert_eq!(app.tabs[0].status, "No matches found");
-    app.search_case_sensitive = false;
+    app.search_options.case_sensitive = false;
     app.replace(true);
     assert_eq!(app.tabs[0].editor.text(), r#"{"id":"a","id":"b"}"#);
     assert_eq!(app.tabs[0].status, "Replaced 2 occurrence(s)");
