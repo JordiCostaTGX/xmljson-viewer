@@ -671,20 +671,32 @@ impl HoverSession {
 
     fn click(&mut self, app: &mut App, label: &str) {
         let pos = self.position(app, label);
+        self.click_at(app, pos, egui::PointerButton::Primary);
+    }
+
+    fn click_at(
+        &mut self,
+        app: &mut App,
+        pos: Pos2,
+        button: egui::PointerButton,
+    ) -> Vec<egui::OutputCommand> {
+        let mut commands = vec![];
         for pressed in [true, false] {
-            self.frame(
+            let output = self.frame(
                 app,
                 vec![
                     egui::Event::PointerMoved(pos),
                     egui::Event::PointerButton {
                         pos,
-                        button: egui::PointerButton::Primary,
+                        button,
                         pressed,
                         modifiers: Modifiers::NONE,
                     },
                 ],
             );
+            commands.extend(output.platform_output.commands);
         }
+        commands
     }
 
     fn dismiss_menu(&mut self, app: &mut App) {
@@ -699,6 +711,57 @@ impl HoverSession {
             }],
         );
     }
+}
+
+#[test]
+fn copy_path_targets_the_clicked_field_in_editor_and_tree() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    let text = "{\n  \"one\": 1,\n  \"two\": 2\n}";
+    load(&mut app, 0, text, Kind::Json);
+    app.tabs[0].editor.select_all();
+    for (label, expected) in [
+        ("  \"one\": 1,", "$.one"),
+        ("two: 2", "$.two"),
+        ("<room id=\"7\">", "/r/room/@id"),
+    ] {
+        if label.starts_with('<') {
+            load(&mut app, 0, "<r><room id='7'/></r>", Kind::Xml);
+        }
+        let mut pos = screen.position(&mut app, label);
+        if label.starts_with(' ') {
+            let bounds = find_text(&screen.frame(&mut app, vec![]), label).unwrap();
+            pos.x = bounds.right() - 1.2 * bounds.width() / label.len() as f32;
+        }
+        let selection = app.tabs[0].editor.selection();
+        screen.click_at(&mut app, pos, egui::PointerButton::Secondary);
+        let pos = screen.position(&mut app, "Copy Path");
+        let commands = screen.click_at(&mut app, pos, egui::PointerButton::Primary);
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(path) if path == expected))
+        );
+        assert_eq!(app.tabs[0].editor.selection(), selection);
+        screen.frame(&mut app, vec![]);
+    }
+}
+
+#[test]
+fn copy_path_does_not_use_stale_offsets_after_editing() {
+    let mut app = App::new(None);
+    let mut screen = HoverSession::new();
+    load(&mut app, 0, r#"{"a":1}"#, Kind::Json);
+    let pos = screen.position(&mut app, r#"{"a":1}"#);
+    screen.click_at(&mut app, pos, egui::PointerButton::Secondary);
+    app.tabs[0].editor.replace(0..7, "{");
+    let pos = screen.position(&mut app, "Copy Path");
+    let commands = screen.click_at(&mut app, pos, egui::PointerButton::Primary);
+    assert!(
+        !commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)))
+    );
 }
 
 #[test]

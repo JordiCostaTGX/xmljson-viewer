@@ -14,6 +14,7 @@ mod tree;
 mod tree_style;
 mod ui;
 mod update;
+mod window;
 
 use document::Kind;
 use single_instance::Launch;
