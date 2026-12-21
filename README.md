@@ -101,6 +101,13 @@ with a fallback renderer. The last backend that worked is stored in
 so an affected PC does not crash again on every other start. Delete that file
 to return to the default order.
 
+**Help › About** shows the active graphics backend and, for wgpu, the
+adapter and device type. `Cpu` means software rendering. Windows opened
+together wait only for graphics initialization, not for the other window to
+close. If an older version saved a fallback while another window was still
+starting, the viewer retries DX12 when the startup log confirms that the
+overlapping DX12 launch succeeded on a GPU. A real crash still takes priority.
+
 You can also force a specific backend via command-line flag or
 `XMLJSON_RENDERER` (`auto`, `wgpu`, `dx12`, `software`, `gl`). Forced
 backends are not remembered:

@@ -127,12 +127,13 @@ fn write_line(file: &mut File, message: &str) {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let _ = writeln!(
-        file,
-        "[{}] [pid {}] {message}",
+    // Append the complete line in one write so other windows cannot split its PID.
+    let line = format!(
+        "[{}] [pid {}] {message}\n",
         timestamp.as_secs_f64(),
         std::process::id()
     );
+    let _ = file.write_all(line.as_bytes());
     let _ = file.flush();
 }
 
@@ -221,35 +222,127 @@ pub fn initialize() {
     ));
 }
 
-pub fn previous_graphics_init_failure() -> Option<String> {
-    let path = LOG.get()?.pending_marker_path();
-    let content = fs::read_to_string(path).ok()?;
-    let trimmed = content.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+// Only the owner may interpret or change the crash marker. The OS releases the
+// lock even on a native driver crash, leaving the interrupted attempt on disk.
+pub struct GraphicsStartup<'a> {
+    log: &'a StartupLog,
+    _lock: File,
 }
 
-pub fn mark_graphics_init_started(attempt: &str) {
-    if let Some(log) = LOG.get() {
-        let _ = fs::write(log.pending_marker_path(), attempt);
+pub fn graphics_startup() -> Option<GraphicsStartup<'static>> {
+    GraphicsStartup::acquire(LOG.get()?)
+        .inspect_err(|e| record(&format!("Cannot track graphics startup: {e}")))
+        .ok()
+}
+
+impl<'a> GraphicsStartup<'a> {
+    fn acquire(log: &'a StartupLog) -> io::Result<Self> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(log.directory.join("graphics-init.lock"))?;
+        lock.lock()?;
+        Ok(Self { log, _lock: lock })
+    }
+
+    fn read(&self, path: PathBuf) -> Option<String> {
+        match fs::read_to_string(&path) {
+            Ok(value) => Some(value.trim().to_owned()).filter(|s| !s.is_empty()),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.log
+                        .write(&format!("Cannot read {}: {e}", path.display()));
+                }
+                None
+            }
+        }
+    }
+
+    pub fn previous_failure(&self) -> Option<String> {
+        self.read(self.log.pending_marker_path())
+    }
+
+    pub fn remembered_renderer(&self) -> Option<String> {
+        let renderer = self.read(self.log.remembered_renderer_path())?;
+        if cfg!(windows)
+            && matches!(renderer.as_str(), "glow" | "wgpu-software")
+            && self
+                .read(self.log.path.clone())
+                .is_some_and(|log| false_dx12_fallback(&log))
+        {
+            self.log
+                .write("Retrying previously successful DX12 hardware rendering");
+            return None;
+        }
+        Some(renderer)
+    }
+
+    pub fn start(&self, attempt: &str) {
+        if let Err(e) = fs::write(self.log.pending_marker_path(), attempt) {
+            self.log
+                .write(&format!("Cannot mark graphics startup: {e}"));
+        }
+    }
+
+    pub fn remember(&self, attempt: &str) {
+        if let Err(e) = fs::write(self.log.remembered_renderer_path(), attempt) {
+            self.log
+                .write(&format!("Cannot save graphics preference: {e}"));
+        }
     }
 }
 
-pub fn mark_graphics_init_succeeded() {
-    if let Some(log) = LOG.get() {
-        let _ = fs::remove_file(log.pending_marker_path());
+impl Drop for GraphicsStartup<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_file(self.log.pending_marker_path())
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            self.log
+                .write(&format!("Cannot clear graphics marker: {e}"));
+        }
     }
 }
 
-pub fn remembered_renderer() -> Option<String> {
-    let content = fs::read_to_string(LOG.get()?.remembered_renderer_path()).ok()?;
-    let trimmed = content.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-pub fn remember_renderer(attempt: &str) {
-    if let Some(log) = LOG.get() {
-        let _ = fs::write(log.remembered_renderer_path(), attempt);
+// Older versions could persist another window's fallback. Never retry a
+// failed DX12 attempt based on an earlier success or another process's log.
+fn false_dx12_fallback(log: &str) -> bool {
+    let mut pid = None;
+    let mut hardware = false;
+    let mut initialized = false;
+    let mut overlap = false;
+    for line in log.lines() {
+        let Some((process, message)) = line
+            .split_once("] [pid ")
+            .and_then(|(_, s)| s.split_once("] "))
+        else {
+            continue;
+        };
+        if message.starts_with("Trying graphics backend ") {
+            if message.ends_with(": wgpu (DX12 / WARP fallback)") {
+                pid = Some(process);
+                hardware = false;
+                initialized = false;
+                overlap = false;
+            } else if pid == Some(process) && !initialized {
+                pid = None;
+            }
+        } else if pid == Some(process) {
+            if message.starts_with("Selected graphics adapter: ") {
+                hardware = message.ends_with("(Dx12, IntegratedGpu)")
+                    || message.ends_with("(Dx12, DiscreteGpu)");
+            } else if message == "Editor initialized" {
+                initialized = true;
+            }
+        } else if !initialized
+            && message
+                .starts_with("Previous launch did not finish graphics initialization (wgpu-dx12);")
+        {
+            overlap = true;
+        }
     }
+    pid.is_some() && overlap && hardware && initialized
 }
 
 pub fn record(message: &str) {
@@ -301,6 +394,51 @@ fn log_viewer_command(path: &Path) -> std::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_marker_is_exclusive_until_initialization_finishes() {
+        let directory =
+            std::env::temp_dir().join(format!("viewer-graphics-{}", std::process::id()));
+        let log = StartupLog::create(&directory).unwrap();
+        fs::write(log.pending_marker_path(), "glow").unwrap();
+        let startup = GraphicsStartup::acquire(&log).unwrap();
+        assert_eq!(startup.previous_failure().as_deref(), Some("glow"));
+        startup.start("wgpu-dx12");
+        let other = File::open(directory.join("graphics-init.lock")).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(other);
+        startup.remember("wgpu-dx12");
+        drop(startup);
+        let second = GraphicsStartup::acquire(&log).unwrap();
+        assert_eq!(second.previous_failure(), None);
+        assert_eq!(second.remembered_renderer().as_deref(), Some("wgpu-dx12"));
+        drop(second);
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn only_recover_a_confirmed_overlap_with_a_successful_hardware_launch() {
+        let start = "[1] [pid 10] Trying graphics backend 1/3: wgpu (DX12 / WARP fallback)\n";
+        let overlap = "[2] [pid 11] Previous launch did not finish graphics initialization (wgpu-dx12); prioritizing fallback renderer\n";
+        let gpu = "[3] [pid 10] Selected graphics adapter: Card (Dx12, DiscreteGpu)\n";
+        let done = "[4] [pid 10] Editor initialized\n";
+        let recovered = format!("{start}{overlap}{gpu}{done}");
+        assert!(false_dx12_fallback(&recovered));
+        assert!(!false_dx12_fallback(&format!(
+            "{start}{gpu}{done}{overlap}"
+        )));
+        assert!(!false_dx12_fallback(
+            &recovered.replace("DiscreteGpu", "Cpu")
+        ));
+        assert!(!false_dx12_fallback(
+            &recovered.replace("[4] [pid 10]", "[4] [pid 11]")
+        ));
+        assert!(!false_dx12_fallback(&format!("{recovered}{start}{gpu}")));
+    }
 
     #[test]
     fn startup_log_keeps_entries_from_every_process_and_rotates_when_large() {
