@@ -28,6 +28,24 @@ const WINDOW: usize = 1024;
 const WINDOW_SPAN: usize = 4096;
 const MAX_UNDO: usize = 1000;
 const FONT_SIZE: f32 = 14.0;
+/// Longest selection or word that Ctrl+F copies into the search field.
+const MAX_SEARCH_SEED: usize = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    /// Skip matches that start or end inside a longer word, as VS Code's "Match Whole Word".
+    pub whole_word: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            case_sensitive: true,
+            whole_word: false,
+        }
+    }
+}
 
 struct Edit {
     start: usize,
@@ -169,7 +187,7 @@ pub struct Editor {
     scroll: Option<Scroll>,
     layouts: HashMap<(usize, usize), LineLayout>,
     query: String,
-    case_sensitive: bool,
+    search_options: SearchOptions,
     matches: Vec<Range<usize>>,
     matches_version: u64,
     page_rows: usize,
@@ -206,7 +224,7 @@ impl Default for Editor {
             scroll: None,
             layouts: HashMap::new(),
             query: String::new(),
-            case_sensitive: true,
+            search_options: SearchOptions::default(),
             matches: vec![],
             matches_version: u64::MAX,
             page_rows: 20,
@@ -397,12 +415,35 @@ impl Editor {
         true
     }
 
-    pub fn set_search(&mut self, query: &str, case_sensitive: bool) {
-        if self.query != query || self.case_sensitive != case_sensitive {
+    pub fn set_search(&mut self, query: &str, options: SearchOptions) {
+        if self.query != query || self.search_options != options {
             self.query = query.into();
-            self.case_sensitive = case_sensitive;
+            self.search_options = options;
             self.matches_version = u64::MAX;
         }
+    }
+
+    /// Text to search for: a single-line selection, or the word at the caret when nothing is
+    /// selected.
+    pub fn search_seed(&self) -> Option<String> {
+        let selection = self.selection();
+        if !selection.is_empty() {
+            if selection.len() > MAX_SEARCH_SEED {
+                return None;
+            }
+            let text = self.selected_text();
+            return (!text.contains(['\n', '\r'])).then_some(text);
+        }
+        let is_word = |at: usize| at < self.len_chars() && class(self.rope.char(at)) == 1;
+        let at = if is_word(self.cursor) {
+            self.cursor
+        } else if self.cursor > 0 && is_word(self.cursor - 1) {
+            self.cursor - 1
+        } else {
+            return None;
+        };
+        let word = self.word_range(at);
+        (word.len() <= MAX_SEARCH_SEED).then(|| self.slice(word))
     }
 
     /// Replaces the selection if it is a match, then selects the next match.
@@ -493,16 +534,29 @@ impl Editor {
         }
         let mut text = self.rope.to_string();
         let mut query = self.query.clone();
-        if !self.case_sensitive {
+        if !self.search_options.case_sensitive {
             text = text.chars().map(fold).collect();
             query = query.chars().map(fold).collect();
         }
         let length = query.chars().count();
-        let (mut byte, mut chars) = (0, 0);
-        for (at, _) in text.match_indices(query.as_str()) {
-            chars += text[byte..at].chars().count();
-            byte = at;
+        let is_word = |ch: Option<char>| ch.is_some_and(|ch| class(ch) == 1);
+        // A boundary is broken only when word characters sit on both sides of it.
+        let broken = |byte: usize| {
+            is_word(text[..byte].chars().next_back()) && is_word(text[byte..].chars().next())
+        };
+        let (mut from, mut counted, mut chars) = (0, 0, 0);
+        while let Some(found) = text[from..].find(query.as_str()) {
+            let at = from + found;
+            let end = at + query.len();
+            if self.search_options.whole_word && (broken(at) || broken(end)) {
+                // Retry one char later: a rejected match may overlap a valid one.
+                from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+            chars += text[counted..at].chars().count();
+            counted = at;
             self.matches.push(chars..chars + length);
+            from = end;
         }
     }
 
@@ -1675,6 +1729,15 @@ mod tests {
         editor
     }
 
+    const MATCH_CASE: SearchOptions = SearchOptions {
+        case_sensitive: true,
+        whole_word: false,
+    };
+    const IGNORE_CASE: SearchOptions = SearchOptions {
+        case_sensitive: false,
+        whole_word: false,
+    };
+
     #[test]
     fn typing_is_coalesced_and_undo_redo_restore_text() {
         let mut editor = editor("ab");
@@ -1713,7 +1776,7 @@ mod tests {
     #[test]
     fn search_counts_unicode_matches_and_wraps() {
         let mut editor = editor("é x é x");
-        editor.set_search("x", true);
+        editor.set_search("x", MATCH_CASE);
         assert_eq!(editor.match_count(), 2);
         assert!(editor.find(false));
         assert_eq!(editor.selection(), 2..3);
@@ -1730,9 +1793,9 @@ mod tests {
     #[test]
     fn case_insensitive_search_keeps_char_offsets() {
         let mut editor = editor("Éa éA éa");
-        editor.set_search("éa", true);
+        editor.set_search("éa", MATCH_CASE);
         assert_eq!(editor.match_count(), 1);
-        editor.set_search("ÉA", false);
+        editor.set_search("ÉA", IGNORE_CASE);
         assert_eq!(editor.match_count(), 3);
         assert!(editor.find(false));
         assert!(editor.find(false));
@@ -1741,16 +1804,78 @@ mod tests {
     }
 
     #[test]
+    fn whole_word_search_skips_matches_inside_longer_words() {
+        let whole_word = SearchOptions {
+            whole_word: true,
+            ..MATCH_CASE
+        };
+        let mut overlapping = editor("ba a a");
+        overlapping.set_search("a a", whole_word);
+        assert_eq!(overlapping.match_count(), 1, "the rejected 'a a' in 'ba a'");
+        assert!(overlapping.find(false));
+        assert_eq!(overlapping.selection(), 3..6);
+
+        let mut unicode = editor("Éa éab ÉA");
+        unicode.set_search(
+            "éa",
+            SearchOptions {
+                whole_word: true,
+                ..IGNORE_CASE
+            },
+        );
+        assert_eq!(unicode.match_count(), 2);
+
+        let text = r#"{"a":123,"b":1234,"c":"A123","d":"123-4","e":"_123"}"#;
+        let mut editor = editor(text);
+        editor.set_search("123", MATCH_CASE);
+        assert_eq!(editor.match_count(), 5);
+        editor.set_search("123", whole_word);
+        assert_eq!(editor.match_count(), 2);
+        assert!(editor.find(false));
+        assert_eq!(editor.selection(), 5..8);
+        assert!(editor.find(false));
+        let second = text.find("123-").unwrap();
+        assert_eq!(editor.selection(), second..second + 3);
+        // Edges that are not word characters always count as boundaries.
+        editor.set_search(":123,", whole_word);
+        assert_eq!(editor.match_count(), 1);
+    }
+
+    #[test]
+    fn search_seed_uses_a_one_line_selection_or_the_word_at_the_caret() {
+        let mut long = editor(&"x".repeat(MAX_SEARCH_SEED + 1));
+        assert_eq!(long.search_seed(), None);
+        long.select_all();
+        assert_eq!(long.search_seed(), None);
+
+        let mut editor = editor("{\"code\": \"ES-AN\",\n \"n\": 1}");
+        editor.place_cursor(4);
+        assert_eq!(editor.search_seed().as_deref(), Some("code"));
+        editor.place_cursor(6);
+        assert_eq!(
+            editor.search_seed().as_deref(),
+            Some("code"),
+            "caret after the word"
+        );
+        editor.place_cursor(8);
+        assert_eq!(editor.search_seed(), None, "no word next to the caret");
+        editor.select_range(9, 15);
+        assert_eq!(editor.search_seed().as_deref(), Some("\"ES-AN"));
+        editor.select_range(10, 20);
+        assert_eq!(editor.search_seed(), None, "multi-line selection");
+    }
+
+    #[test]
     fn replace_selects_first_then_replaces_and_replace_all_is_one_undo() {
         let mut editor = editor("a-b-a-b");
-        editor.set_search("a", true);
+        editor.set_search("a", MATCH_CASE);
         assert!(!editor.replace_match("xyz"), "first press only selects");
         assert_eq!(editor.selection(), 0..1);
         assert!(editor.replace_match("xyz"));
         assert_eq!(editor.text(), "xyz-b-a-b");
         assert_eq!(editor.selected_text(), "a");
 
-        editor.set_search("B", false);
+        editor.set_search("B", IGNORE_CASE);
         assert_eq!(editor.replace_all("éé"), 2);
         assert_eq!(editor.text(), "xyz-éé-a-éé");
         assert_eq!(editor.match_count(), 0);
@@ -1936,7 +2061,7 @@ mod tests {
     fn replace_all_and_new_text_drop_folds() {
         let mut editor = foldable(NESTED);
         editor.fold_all();
-        editor.set_search("\"", true);
+        editor.set_search("\"", MATCH_CASE);
         assert_eq!(editor.replace_all("'"), 8);
         assert_eq!(editor.rows(), editor.rope.len_lines());
         assert!(!editor.can_fold_all());

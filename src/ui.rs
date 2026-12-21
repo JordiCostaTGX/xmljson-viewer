@@ -1,6 +1,6 @@
 use crate::{
     document::{self, Document, Kind, PathHit},
-    editor::Editor,
+    editor::{Editor, SearchOptions},
     fold::{self, Region},
     settings::{self, Settings},
     theme::Theme,
@@ -489,6 +489,8 @@ enum Action {
     Next,
     Previous,
     HideSearch,
+    ToggleCaseSensitive,
+    ToggleWholeWord,
     Undo,
     Redo,
     SelectAll,
@@ -535,6 +537,8 @@ const ACTION_SHORTCUTS: &[(Modifiers, Key, Action)] = {
         (command_shift, Key::CloseBracket, Action::Unfold),
         (command_shift, Key::CloseCurlyBracket, Action::Unfold),
         (Modifiers::NONE, Key::Escape, Action::HideSearch),
+        (Modifiers::ALT, Key::C, Action::ToggleCaseSensitive),
+        (Modifiers::ALT, Key::W, Action::ToggleWholeWord),
     ]
 };
 
@@ -551,6 +555,12 @@ fn command_help(ui: &mut egui::Ui, description: &str, shortcuts: &[String]) {
 
 fn mouse_command_help(response: egui::Response, description: &str) -> egui::Response {
     response.on_hover_ui(|ui| command_help(ui, description, &[]))
+}
+
+fn typing_in_search(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| {
+        memory.has_focus(Id::unique(SEARCH_ID)) || memory.has_focus(Id::unique(REPLACE_ID))
+    })
 }
 
 impl Action {
@@ -577,8 +587,14 @@ impl Action {
                 "Select and expand the tree node at the caret, then scroll it into view."
             }
             Self::Format => "Format the document with two-space indentation.",
-            Self::Search => "Show or hide search and focus the search field.",
-            Self::Replace => "Show or hide the search and replace fields.",
+            Self::Search => {
+                "Show search filled with the selected text, or the word at the caret, and focus \
+                 the search field. Press it again in the search field to hide it."
+            }
+            Self::Replace => {
+                "Show search and replace filled with the selected text, or the word at the \
+                 caret. Press it again in the search fields to hide them."
+            }
             Self::ReplaceNext => "Select the next match, or replace it if it is already selected.",
             Self::ReplaceAll => "Replace every match in the document as one undoable edit.",
             Self::Next => "Select the next search match, wrapping at the end of the document.",
@@ -586,6 +602,13 @@ impl Action {
                 "Select the previous search match, wrapping at the start of the document."
             }
             Self::HideSearch => "Close search and replace and return focus to the editor.",
+            Self::ToggleCaseSensitive => {
+                "Match case: make find and replace distinguish uppercase from lowercase."
+            }
+            Self::ToggleWholeWord => {
+                "Match whole word: skip matches inside longer words, so 123 does not find 1234 \
+                 or A123."
+            }
             Self::Undo => "Undo the last edit in the active document.",
             Self::Redo => "Restore the last edit that was undone.",
             Self::SelectAll => "Select all text in the active document.",
@@ -679,7 +702,7 @@ pub struct App {
     open_requests: Option<mpsc::Receiver<Vec<PathBuf>>>,
     search_visible: bool,
     search_query: String,
-    search_case_sensitive: bool,
+    search_options: SearchOptions,
     decode_on_open: bool,
     replace_visible: bool,
     replace_text: String,
@@ -752,7 +775,7 @@ impl App {
             open_requests: None,
             search_visible: false,
             search_query: String::new(),
-            search_case_sensitive: true,
+            search_options: SearchOptions::default(),
             decode_on_open: false,
             replace_visible: false,
             replace_text: String::new(),
@@ -791,7 +814,10 @@ impl App {
         }
         self.tree_width = settings.tree_width.clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH);
         self.open_files_in_new_window = settings.open_files_in_new_window;
-        self.search_case_sensitive = settings.search_case_sensitive;
+        self.search_options = SearchOptions {
+            case_sensitive: settings.search_case_sensitive,
+            whole_word: settings.search_whole_word,
+        };
         self.decode_on_open = settings.decode_on_open;
         self.theme = Theme::from_id(&settings.theme);
         self.check_for_updates = settings.check_for_updates;
@@ -1445,21 +1471,44 @@ impl App {
     fn find(&mut self, backwards: bool) {
         let tab = &mut self.tabs[self.active];
         tab.editor
-            .set_search(&self.search_query, self.search_case_sensitive);
+            .set_search(&self.search_query, self.search_options);
         if !tab.editor.find(backwards) {
             tab.status = "No matches found".into();
         }
     }
 
-    fn toggle_search(&mut self, replace: bool) {
-        if self.search_visible && self.replace_visible == replace {
+    /// Opens search filled with the editor's selection or word. Pressed again while typing in
+    /// the search fields, it closes them instead.
+    fn toggle_search(&mut self, replace: bool, ctx: &egui::Context) {
+        let typing = typing_in_search(ctx);
+        if self.search_visible && typing && self.replace_visible == replace {
             self.search_visible = false;
             self.replace_visible = false;
             self.focus_editor = true;
         } else {
+            if !typing && let Some(seed) = self.tabs[self.active].editor.search_seed() {
+                self.search_query = seed;
+            }
             self.search_visible = true;
             self.replace_visible = replace;
             self.focus_search = true;
+        }
+    }
+
+    fn toggle_search_option(&mut self, whole_word: bool) {
+        let options = &mut self.search_options;
+        let value = if whole_word {
+            &mut options.whole_word
+        } else {
+            &mut options.case_sensitive
+        };
+        *value = !*value;
+        if self.persist_settings {
+            let options = self.search_options;
+            settings::update(|settings| {
+                settings.search_case_sensitive = options.case_sensitive;
+                settings.search_whole_word = options.whole_word;
+            });
         }
     }
 
@@ -1470,7 +1519,7 @@ impl App {
             return;
         }
         tab.editor
-            .set_search(&self.search_query, self.search_case_sensitive);
+            .set_search(&self.search_query, self.search_options);
         if tab.editor.match_count() == 0 {
             tab.status = "No matches found".into();
         } else if all {
@@ -1582,13 +1631,15 @@ impl App {
                 self.focus_editor = true;
             }
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
-            Action::Search => self.toggle_search(false),
-            Action::Replace => self.toggle_search(true),
+            Action::Search => self.toggle_search(false, ctx),
+            Action::Replace => self.toggle_search(true, ctx),
             Action::HideSearch => {
                 self.search_visible = false;
                 self.replace_visible = false;
                 self.focus_editor = true;
             }
+            Action::ToggleCaseSensitive => self.toggle_search_option(false),
+            Action::ToggleWholeWord => self.toggle_search_option(true),
             Action::ReplaceNext => self.replace(false),
             Action::ReplaceAll => self.replace(true),
             Action::Next => self.find(false),
@@ -1642,11 +1693,9 @@ impl App {
         if self.dialog.is_some() {
             return vec![];
         }
-        let typing_in_search = ctx.memory(|memory| {
-            memory.has_focus(Id::unique(SEARCH_ID)) || memory.has_focus(Id::unique(REPLACE_ID))
-        });
+        let typing_in_search = typing_in_search(ctx);
         ctx.input_mut(|input| {
-            ACTION_SHORTCUTS
+            let actions: Vec<Action> = ACTION_SHORTCUTS
                 .iter()
                 .copied()
                 .filter(|&(_, _, action)| match action {
@@ -1655,14 +1704,28 @@ impl App {
                     | Action::SelectAll
                     | Action::Fold
                     | Action::Unfold => !typing_in_search,
-                    Action::HideSearch => self.search_visible,
+                    Action::HideSearch | Action::ToggleCaseSensitive | Action::ToggleWholeWord => {
+                        self.search_visible
+                    }
                     _ => true,
                 })
                 .filter(|(modifiers, key, _)| {
                     input.consume_shortcut(&KeyboardShortcut::new(*modifiers, *key))
                 })
                 .map(|(_, _, action)| action)
-                .collect()
+                .collect();
+            if actions.iter().any(|action| {
+                matches!(
+                    action,
+                    Action::ToggleCaseSensitive | Action::ToggleWholeWord
+                )
+            }) {
+                // Alt+letter also arrives as typed text ("c", or "ç" on macOS).
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Text(_)));
+            }
+            actions
         })
     }
 
@@ -1873,14 +1936,6 @@ impl App {
                         settings::update(|settings| settings.open_files_in_new_window = value);
                     }
                     let response = mouse_command_help(
-                        ui.checkbox(&mut self.search_case_sensitive, "Case-sensitive search"),
-                        "Make find and replace distinguish uppercase from lowercase.",
-                    );
-                    if response.changed() && self.persist_settings {
-                        let value = self.search_case_sensitive;
-                        settings::update(|settings| settings.search_case_sensitive = value);
-                    }
-                    let response = mouse_command_help(
                         ui.checkbox(&mut self.decode_on_open, "Decode files on open"),
                         "Decode and structure opened files automatically. \
                          Use Undo to restore the original text.",
@@ -2033,7 +2088,7 @@ impl App {
         };
         self.tabs[self.active]
             .editor
-            .set_search(&query, self.search_case_sensitive);
+            .set_search(&query, self.search_options);
         if self.search_visible {
             // Not resizable, so the panel grows when the replace row appears.
             egui::Panel::bottom("search")
@@ -2056,22 +2111,45 @@ impl App {
                         if !self.search_query.is_empty() {
                             ui.label(format!("{} matches", editor.match_count()));
                         }
-                        let hint = if self.search_case_sensitive {
-                            "Find (case-sensitive)…"
-                        } else {
-                            "Find (ignoring case)…"
-                        };
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut self.search_query)
-                                .id(Id::unique(SEARCH_ID))
-                                .hint_text(hint)
-                                .desired_width(f32::INFINITY),
-                        );
+                        let options = self.search_options;
+                        let mut toggled = false;
+                        for (label, on, action) in [
+                            (
+                                egui::RichText::new("ab").underline(),
+                                options.whole_word,
+                                Action::ToggleWholeWord,
+                            ),
+                            (
+                                egui::RichText::new("Aa"),
+                                options.case_sensitive,
+                                Action::ToggleCaseSensitive,
+                            ),
+                        ] {
+                            if action.help(ui.selectable_label(on, label)).clicked() {
+                                actions.push(action);
+                                toggled = true;
+                            }
+                        }
+                        let mut output = egui::TextEdit::singleline(&mut self.search_query)
+                            .id(Id::unique(SEARCH_ID))
+                            .hint_text("Find…")
+                            .desired_width(f32::INFINITY)
+                            .show(ui);
+                        let response = output.response;
                         if std::mem::take(&mut self.focus_search) {
+                            response.request_focus();
+                            // Typing replaces the text that Ctrl+F filled in.
+                            let end = egui::text::CCursor::new(self.search_query.chars().count());
+                            let all =
+                                egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+                            output.state.cursor.set_char_range(Some(all));
+                            output.state.store(ui.ctx(), response.id);
+                        } else if toggled {
+                            // Keep typing and Enter working after clicking Aa or ab.
                             response.request_focus();
                         }
                         if response.changed() {
-                            editor.set_search(&self.search_query, self.search_case_sensitive);
+                            editor.set_search(&self.search_query, self.search_options);
                         }
                         if response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))
                         {

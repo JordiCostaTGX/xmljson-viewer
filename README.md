@@ -196,8 +196,12 @@ SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
   text or CDATA node and choose **Open as JSON** for embedded objects and arrays.
   The decoded payload opens in a new tab without changing the source document.
 - Literal search, highlighted matches, a match count, and next/previous
-  navigation with wraparound. Search is case-sensitive by default; turn off
-  **Options › Case-sensitive search** to ignore case.
+  navigation with wraparound. The **Aa** button next to the search box
+  (`Alt+C`) matches case and is on by default; **ab** (`Alt+W`) matches whole
+  words only, so `123` does not find `1234` or `A123` (letters, digits and `_`
+  are word characters). Both choices are remembered. `Ctrl+F` fills the box
+  with the selected text when it fits on one line or, with nothing selected,
+  with the word at the caret, and selects it so typing replaces it.
 - Replace (`Ctrl+H` or **Edit › Replace**): **Replace** selects the next
   match and replaces it on the next press; **Replace all** changes every
   match as a single undoable edit.
@@ -240,14 +244,16 @@ context menu; they have no dedicated keyboard shortcut.
 
 **Search and replace**
 
-| Shortcut                                            | Action                                          |
-| --------------------------------------------------- | ----------------------------------------------- |
-| Ctrl+F                                              | Show search and focus its box (again: close it) |
-| Ctrl+H or Ctrl+Alt+F (Cmd+Option+F on macOS)         | Show search and replace (again: close them)     |
-| Enter in the search box, F3                         | Next match                                      |
-| Shift+F3                                            | Previous match                                  |
-| Enter in the replace box                            | Replace (same as the **Replace** button)        |
-| Escape                                              | Close search                                    |
+| Shortcut                                     | Action                                                                                 |
+| -------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Ctrl+F                                       | Show search filled with the selection or the word at the caret (in the box: close it)  |
+| Ctrl+H or Ctrl+Alt+F (Cmd+Option+F on macOS) | Show search and replace, filled the same way (in the boxes: close them)                |
+| Enter in the search box, F3                  | Next match                                                                             |
+| Shift+F3                                     | Previous match                                                                         |
+| Alt+C (Option+C on macOS)                    | Toggle **Aa**, match case, while search is open                                        |
+| Alt+W (Option+W on macOS)                    | Toggle **ab**, match whole word, while search is open                                  |
+| Enter in the replace box                     | Replace (same as the **Replace** button)                                               |
+| Escape                                       | Close search                                                                           |
 
 While the search or replace box has focus, Ctrl+A, Ctrl+Z and Ctrl+Y act on
 that box, and the fold shortcuts do nothing.
