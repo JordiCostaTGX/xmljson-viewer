@@ -63,9 +63,18 @@ pub struct Node {
     pub parent: Option<usize>,
     pub children: Arc<[usize]>,
     pub structural: bool,
+    /// Source bytes occupied by the quoted JSON key or XML opening tag, not its preview.
+    prefix_len: u32,
 }
 
 impl Node {
+    fn xml_name(&self) -> Option<&str> {
+        match self.label_style {
+            LabelStyle::Xml { element_end, .. } => Some(&self.label[1..element_end as usize]),
+            _ => None,
+        }
+    }
+
     pub fn embedded_kind(&self) -> Option<Kind> {
         match self.label_style {
             LabelStyle::Json {
@@ -114,6 +123,12 @@ impl Node {
 pub struct Document {
     pub nodes: Vec<Node>,
     pub roots: Arc<[usize]>,
+    default_namespace: bool,
+}
+
+pub enum PathHit {
+    Source(usize),
+    Tree(Option<String>),
 }
 
 impl Document {
@@ -124,6 +139,112 @@ impl Document {
                 .then_some(id)
         })
     }
+
+    pub fn path(&self, source: &ropey::Rope, id: usize, hit: PathHit) -> Result<String, String> {
+        let mut branch = Vec::new();
+        let mut next = Some(id);
+        while let Some(index) = next {
+            branch.push(index);
+            next = self.nodes[index].parent;
+        }
+        let mut path = String::new();
+        for index in branch.into_iter().rev() {
+            let node = &self.nodes[index];
+            let siblings = node
+                .parent
+                .map_or(&self.roots, |parent| &self.nodes[parent].children);
+            let start = node.range.start;
+            let end = start + node.prefix_len as usize;
+            match node.label_style {
+                LabelStyle::Json { .. } if node.parent.is_none() => path.push('$'),
+                LabelStyle::Json { .. } if node.prefix_len == 0 => {
+                    let position = siblings.partition_point(|&child| child < index);
+                    path.push_str(&format!("[{position}]"));
+                }
+                LabelStyle::Json { .. } => {
+                    let raw = source.byte_slice(start..end).to_string();
+                    let key: String = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    if key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        path.push('.');
+                        path.push_str(&key);
+                    } else {
+                        path.push('[');
+                        path.push_str(&raw);
+                        path.push(']');
+                    }
+                }
+                LabelStyle::Xml { .. } => {
+                    let name = node.xml_name().ok_or("Missing XML element name")?;
+                    path.push('/');
+                    if self.default_namespace || name.contains(':') {
+                        path.push_str(&format!("*[name()='{name}']"));
+                    } else {
+                        path.push_str(name);
+                    }
+                    let mut matches = siblings
+                        .iter()
+                        .copied()
+                        .filter(|&sibling| self.nodes[sibling].xml_name() == Some(name));
+                    let position = matches
+                        .by_ref()
+                        .take_while(|&sibling| sibling != index)
+                        .count()
+                        + 1;
+                    if position > 1 || matches.next().is_some() {
+                        path.push_str(&format!("[{position}]"));
+                    }
+                }
+                LabelStyle::Text => {}
+                LabelStyle::Plain => return Err("No path for this node".into()),
+            }
+        }
+        let node = &self.nodes[id];
+        let attr = match hit {
+            PathHit::Tree(name) => name,
+            PathHit::Source(hit) => node.xml_name().and_then(|name| {
+                let byte = source.char_to_byte(hit);
+                let start = node.range.start;
+                let end = start + node.prefix_len as usize;
+                if !(start..end).contains(&byte) {
+                    return None;
+                }
+                let tag = source.byte_slice(start..end).to_string();
+                attribute_at(&tag, byte - start, name.len()).map(str::to_owned)
+            }),
+        };
+        if let Some(name) = attr {
+            if name == "xmlns" || name.starts_with("xmlns:") {
+                let prefix = name.strip_prefix("xmlns:").unwrap_or("");
+                path.push_str(&format!("/namespace::*[name()='{prefix}']"));
+            } else if name.contains(':') {
+                path.push_str(&format!("/@*[name()='{name}']"));
+            } else {
+                path.push_str("/@");
+                path.push_str(&name);
+            }
+        }
+        Ok(path)
+    }
+}
+
+// The opening tag is already validated. Walk quoted values, including attributes
+// omitted from the tree preview and values containing '=' or '>'.
+fn attribute_at(tag: &str, hit: usize, name_len: usize) -> Option<&str> {
+    let mut rest = &tag[1 + name_len..];
+    while let Some((name, value)) = rest.split_once('=') {
+        let name = name.trim();
+        let start = tag.len() - rest.trim_start().len();
+        let value = value.trim_start();
+        let quote = value.chars().next()?;
+        let (_, after) = value[1..].split_once(quote)?;
+        if (start..tag.len() - after.len()).contains(&hit) {
+            return Some(name);
+        }
+        rest = after;
+    }
+    None
 }
 
 fn preview(text: &str, limit: usize) -> String {
@@ -168,6 +289,7 @@ impl Builder {
             parent,
             children: Arc::from([]),
             structural: true,
+            prefix_len: 0,
         });
         self.children.push(vec![]);
         match parent {
@@ -208,6 +330,7 @@ impl Builder {
         Ok(Document {
             nodes: self.nodes,
             roots: self.roots.into(),
+            default_namespace: false,
         })
     }
 }
@@ -272,16 +395,19 @@ impl<F: Fn() -> bool> JsonScanner<'_, F> {
         &mut self,
         key: &str,
         parent: Option<usize>,
-        key_start: Option<usize>,
+        key_range: Option<Range<usize>>,
     ) -> Result<usize, String> {
         if (self.cancelled)() {
             return Err("Parsing cancelled by a newer edit".into());
         }
         self.whitespace();
-        let start = key_start.unwrap_or(self.offset);
+        let start = key_range.as_ref().map_or(self.offset, |range| range.start);
         let value_start = self.offset;
         let token = self.text.as_bytes()[self.offset];
         let id = self.builder.add(String::new(), start..start, parent)?;
+        if let Some(range) = key_range {
+            self.builder.nodes[id].prefix_len = range.len() as u32;
+        }
         let label = if token == b'{' || token == b'[' {
             self.offset += 1;
             let closing = if token == b'{' { b'}' } else { b']' };
@@ -291,12 +417,12 @@ impl<F: Fn() -> bool> JsonScanner<'_, F> {
                 if token == b'{' {
                     let key_position = self.offset;
                     self.string_end();
-                    let child_key: String =
-                        serde_json::from_str(&self.text[key_position..self.offset])
-                            .map_err(|e| format!("JSON: {e}"))?;
+                    let key_range = key_position..self.offset;
+                    let child_key: String = serde_json::from_str(&self.text[key_range.clone()])
+                        .map_err(|e| format!("JSON: {e}"))?;
                     self.whitespace();
                     self.offset += 1;
-                    self.value(&child_key, Some(id), Some(key_position))?;
+                    self.value(&child_key, Some(id), Some(key_range))?;
                 } else {
                     self.value(&format!("[{count}]"), Some(id), None)?;
                 }
@@ -358,6 +484,7 @@ fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, 
     let mut reader = Reader::from_str(source);
     let mut builder = Builder::new();
     let mut stack = Vec::new();
+    let mut default_namespace = false;
     loop {
         if cancelled() {
             return Err("Parsing cancelled by a newer edit".into());
@@ -382,6 +509,7 @@ fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, 
                     let key =
                         std::str::from_utf8(attr.key.into_inner()).map_err(|e| e.to_string())?;
                     let value = attr.unescape_value().map_err(|e| format!("XML: {e}"))?;
+                    default_namespace |= key == "xmlns" && !value.is_empty();
                     if label.len() < 120 {
                         label.push(' ');
                         let name_start = label.len() as u32;
@@ -400,6 +528,7 @@ fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, 
                 }
                 label.push('>');
                 let id = builder.add(label, start..end, stack.last().copied())?;
+                builder.nodes[id].prefix_len = (end - start) as u32;
                 builder.nodes[id].label_style = LabelStyle::Xml {
                     element_end,
                     attributes: attributes.into_boxed_slice(),
@@ -448,7 +577,9 @@ fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, 
     if builder.roots.is_empty() {
         return Err("XML: no elements found".into());
     }
-    builder.finish(&text)
+    let mut document = builder.finish(&text)?;
+    document.default_namespace = default_namespace;
+    Ok(document)
 }
 
 pub fn format(text: &str, kind: Kind) -> Result<String, String> {
@@ -750,6 +881,39 @@ mod tests {
 
     fn parsed(text: &str, kind: Kind) -> Document {
         parse(Arc::from(text), kind, || false).unwrap()
+    }
+
+    fn path_at(text: &str, field: &str) -> String {
+        let doc = parsed(text, Kind::detect(text));
+        let hit = text[..text.find(field).unwrap()].chars().count();
+        let node = doc.at_cursor(hit as i32).unwrap();
+        doc.path(&ropey::Rope::from_str(text), node, PathHit::Source(hit))
+            .unwrap()
+    }
+
+    #[test]
+    fn json_paths_use_exact_keys_and_zero_based_indices() {
+        let text = r#"{"rooms":["é",{"a.b":{"0":{"price":7}}}]}"#;
+        assert_eq!(path_at(text, "price"), r#"$.rooms[1]["a.b"]["0"].price"#);
+        assert_eq!(path_at(text, "é"), "$.rooms[0]");
+        let key = "x".repeat(100);
+        let text = format!(r#"{{"{key}":{{"a\"b":1}}}}"#);
+        assert_eq!(path_at(&text, "1"), format!(r#"$.{key}["a\"b"]"#));
+    }
+
+    #[test]
+    fn xpath_counts_only_matching_siblings_and_uses_actual_attribute_ranges() {
+        let text = r#"<r><a/><b/><a label='é > =' ns:id = "abc">value</a></r>"#;
+        assert_eq!(path_at(text, "a/"), "/r/a[1]");
+        assert_eq!(path_at(text, "value"), "/r/a[2]");
+        assert_eq!(path_at(text, "ns:id"), "/r/a[2]/@*[name()='ns:id']");
+        assert_eq!(path_at(text, "abc"), "/r/a[2]/@*[name()='ns:id']");
+        assert_eq!(path_at(text, "é"), "/r/a[2]/@label");
+        assert_eq!(path_at(text, "b/"), "/r/b");
+        assert_eq!(
+            path_at(r#"<r xmlns="urn:test"><a/></r>"#, "a/"),
+            "/*[name()='r']/*[name()='a']"
+        );
     }
 
     #[test]

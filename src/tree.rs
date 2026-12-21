@@ -5,8 +5,8 @@ use crate::{
     tree_style,
 };
 use eframe::egui::{
-    Color32, EventFilter, FontId, Id, Key, Modifiers, Rect, ScrollArea, Sense, Shape, Stroke, Ui,
-    pos2, style::ScrollAnimation, vec2,
+    Color32, EventFilter, FontId, Galley, Id, Key, Modifiers, Rect, ScrollArea, Sense, Shape,
+    Stroke, Ui, Vec2, pos2, style::ScrollAnimation, vec2,
 };
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
@@ -27,6 +27,7 @@ pub struct Row {
 
 pub enum TreeAction {
     Select(usize),
+    CopyPath(usize, Option<String>),
     OpenEmbedded(usize),
 }
 
@@ -41,6 +42,7 @@ pub struct Tree {
     autoscroll: AutoScroll,
     /// The last press stopped the autoscroll, so its release must not click a row.
     press_blocked: bool,
+    context_attribute: Option<String>,
 }
 
 fn ids(document: &Document, parent: Option<usize>) -> &[usize] {
@@ -48,6 +50,22 @@ fn ids(document: &Document, parent: Option<usize>) -> &[usize] {
         Some(parent) => &document.nodes[parent].children,
         None => &document.roots,
     }
+}
+
+fn attribute_at(style: Option<&LabelStyle>, galley: &Galley, offset: Vec2) -> Option<String> {
+    let LabelStyle::Xml { attributes, .. } = style? else {
+        return None;
+    };
+    let cursor = galley.cursor_from_pos(offset);
+    let column = cursor.index.0.saturating_sub(usize::from(
+        offset.x < galley.pos_from_cursor(cursor).left(),
+    ));
+    let label = galley.text();
+    let (byte, _) = label.char_indices().nth(column)?;
+    let attr = attributes
+        .iter()
+        .find(|attr| (attr.name.start..=attr.value.end).contains(&(byte as u32)))?;
+    Some(label[attr.name.start as usize..attr.name.end as usize].to_owned())
 }
 
 fn level(document: &Document, parent: Option<usize>) -> Vec<RowKey> {
@@ -78,6 +96,7 @@ impl Tree {
     pub fn set_document(&mut self, document: Arc<Document>) {
         self.expanded.clear();
         self.selected = None;
+        self.context_attribute = None;
         self.scroll_to = None;
         self.keep_visible = None;
         // Expand only the first root; deeper branches stay collapsed.
@@ -383,16 +402,23 @@ impl Tree {
                     }
                 }
                 let galley = painter.layout_job(job);
-                painter.galley(
-                    pos2(left + INDENT, center - galley.size().y / 2.0),
-                    galley,
-                    Color32::GRAY,
-                );
-                if enabled
-                    && let RowKey::Node(node) = row.key
-                    && let Some(kind) = document.nodes[node].embedded_kind()
-                {
+                let origin = pos2(left + INDENT, center - galley.size().y / 2.0);
+                if response.secondary_clicked() {
+                    self.context_attribute = response
+                        .interact_pointer_pos()
+                        .and_then(|pos| attribute_at(style, &galley, pos - origin));
+                }
+                painter.galley(origin, galley, Color32::GRAY);
+                if enabled && let RowKey::Node(node) = row.key {
                     response.context_menu(|ui| {
+                        if ui.button("Copy Path").clicked() {
+                            chosen =
+                                Some(TreeAction::CopyPath(node, self.context_attribute.take()));
+                            ui.close();
+                        }
+                        let Some(kind) = document.nodes[node].embedded_kind() else {
+                            return;
+                        };
                         let label = match kind {
                             Kind::Xml => "Open as XML",
                             Kind::Json => "Open as JSON",

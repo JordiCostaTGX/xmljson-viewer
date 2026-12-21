@@ -1,6 +1,6 @@
 use crate::{
     autoscroll::AutoScroll,
-    document::Kind,
+    document::{Document, Kind},
     fold::Region,
     syntax::{self, State},
     theme::{self, Palette},
@@ -69,6 +69,7 @@ enum MenuAction {
     Redo,
     Cut,
     Copy,
+    CopyPath,
     Paste,
     Delete,
     SelectAll,
@@ -181,6 +182,7 @@ pub struct Editor {
     /// The last press toggled a fold or stopped the autoscroll, so the rest of that gesture
     /// must not move the caret.
     press_blocked: bool,
+    context_target: Option<(usize, usize)>,
     autoscroll: AutoScroll,
     palette: &'static Palette,
     atlas: Option<AtlasState>,
@@ -213,6 +215,7 @@ impl Default for Editor {
             hidden: vec![],
             hidden_lines: 0,
             press_blocked: false,
+            context_target: None,
             autoscroll: AutoScroll::default(),
             palette: &theme::DARK,
             atlas: None,
@@ -254,6 +257,10 @@ impl Editor {
 
     pub fn text(&self) -> String {
         self.rope.to_string()
+    }
+
+    pub fn source(&self) -> &Rope {
+        &self.rope
     }
 
     pub fn cursor(&self) -> usize {
@@ -539,6 +546,7 @@ impl Editor {
 
     fn changed(&mut self, from: usize) {
         self.version += 1;
+        self.context_target = None;
         let line = self.rope.char_to_line(from.min(self.len_chars()));
         self.states.truncate(line + 1);
         // Lines before the edit keep their text, offsets and lexer state.
@@ -1156,7 +1164,14 @@ impl Editor {
         column.min(layout.len)
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: Id, request_focus: bool, palette: &'static Palette) {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        request_focus: bool,
+        palette: &'static Palette,
+        document: Option<&Document>,
+    ) -> Option<(usize, usize)> {
         let ctx = ui.ctx().clone();
         let atlas = Self::atlas_state(&ctx);
         if !std::ptr::eq(self.palette, palette)
@@ -1204,7 +1219,7 @@ impl Editor {
             area,
             [size.x > area.width(), size.y > area.height()],
         );
-        ScrollArea::both()
+        let copy_path = ScrollArea::both()
             .id_salt(id)
             .auto_shrink(false)
             .content_margin(egui::Margin::ZERO)
@@ -1296,6 +1311,18 @@ impl Editor {
                             }
                         } else if secondary {
                             ctx.memory_mut(|memory| memory.request_focus(id));
+                            // The nearest caret can be past the last digit of a value.
+                            let column = hit - layout.start;
+                            let glyph = if column > 0
+                                && pos.x - text_left < Self::x_of(&layout, column, char_width)
+                            {
+                                hit - 1
+                            } else {
+                                hit
+                            };
+                            self.context_target = document
+                                .and_then(|doc| doc.at_cursor(glyph as i32))
+                                .map(|node| (node, glyph));
                             // Like native editors, right-clicking inside the selection keeps it.
                             let selection = self.selection();
                             if !(selection.start..=selection.end).contains(&hit) {
@@ -1454,9 +1481,13 @@ impl Editor {
                     }
                 }
 
-                self.context_menu(&response, id);
+                if document.is_none() {
+                    self.context_target = None;
+                }
+                self.context_menu(&response, id)
             });
         self.atlas = Some(Self::atlas_state(&ctx));
+        copy_path.inner
     }
 
     /// Whether a point is on the fold arrow of its line or on the marker of a folded line;
@@ -1497,7 +1528,7 @@ impl Editor {
         }
     }
 
-    fn context_menu(&mut self, response: &egui::Response, id: Id) {
+    fn context_menu(&mut self, response: &egui::Response, id: Id) -> Option<(usize, usize)> {
         let ctx = response.ctx.clone();
         let selection = self.selection();
         let selected = !selection.is_empty();
@@ -1554,6 +1585,13 @@ impl Editor {
             );
             item(
                 ui,
+                "Copy Path",
+                None,
+                self.context_target.is_some(),
+                MenuAction::CopyPath,
+            );
+            item(
+                ui,
                 "Paste",
                 Some((command, Key::V)),
                 editable,
@@ -1599,9 +1637,7 @@ impl Editor {
                 MenuAction::UnfoldAll,
             );
         });
-        let Some(action) = chosen else {
-            return;
-        };
+        let action = chosen?;
         // Clicking the menu surrendered focus; the editor needs it back to receive the paste.
         ctx.memory_mut(|memory| memory.request_focus(id));
         match action {
@@ -1616,6 +1652,7 @@ impl Editor {
                 self.delete(selection);
             }
             MenuAction::Copy => ctx.copy_text(self.selected_text()),
+            MenuAction::CopyPath => return self.context_target,
             MenuAction::Paste => ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
             MenuAction::Delete => self.delete(selection),
             MenuAction::SelectAll => self.select_all(),
@@ -1624,6 +1661,7 @@ impl Editor {
             MenuAction::FoldAll => self.fold_all(),
             MenuAction::UnfoldAll => self.unfold_all(),
         }
+        None
     }
 }
 
@@ -1743,9 +1781,11 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| editor.ui(ui, id, false, &theme::DARK))
-                .textures_delta
-                .clear();
+            ctx.run_ui(input, |ui| {
+                editor.ui(ui, id, false, &theme::DARK, None);
+            })
+            .textures_delta
+            .clear();
         };
         let galley = |editor: &Editor| editor.layouts[&(0, 0)].galley.clone();
         frame(&mut editor);
@@ -1774,9 +1814,11 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| editor.ui(ui, id, false, &theme::DARK))
-                .textures_delta
-                .clear();
+            ctx.run_ui(input, |ui| {
+                editor.ui(ui, id, false, &theme::DARK, None);
+            })
+            .textures_delta
+            .clear();
         };
         let right_click = |pos| {
             vec![
@@ -1926,7 +1968,9 @@ mod tests {
                 ..Default::default()
             };
             self.ctx
-                .run_ui(input, |ui| editor.ui(ui, self.id, false, &theme::DARK))
+                .run_ui(input, |ui| {
+                    editor.ui(ui, self.id, false, &theme::DARK, None);
+                })
                 .textures_delta
                 .clear();
         }

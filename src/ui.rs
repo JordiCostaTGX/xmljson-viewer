@@ -1,5 +1,5 @@
 use crate::{
-    document::{self, Document, Kind},
+    document::{self, Document, Kind, PathHit},
     editor::Editor,
     fold::{self, Region},
     settings::{self, Settings},
@@ -408,7 +408,23 @@ impl Tab {
     }
 
     fn tree_current(&self) -> bool {
-        self.document.is_some() && self.document_revision == self.revision()
+        self.document.is_some()
+            && self.document_revision == self.revision()
+            && self.seen_version == self.editor.version()
+    }
+
+    fn copy_path(&mut self, ctx: &egui::Context, node: usize, hit: PathHit) {
+        let Some(document) = self.document.as_ref().filter(|_| self.tree_current()) else {
+            self.status = "Wait for parsing to finish before copying a path".into();
+            return;
+        };
+        match document.path(self.editor.source(), node, hit) {
+            Ok(path) => {
+                ctx.copy_text(path);
+                self.status = "Path copied".into();
+            }
+            Err(error) => self.status = format!("Could not copy path: {error}"),
+        }
     }
 
     /// Records edits made since the last check and restarts the analysis timer.
@@ -675,6 +691,9 @@ pub struct App {
     quit_after_save: bool,
     title: String,
     graphics: String,
+    window: Option<crate::window::Placement>,
+    #[cfg(windows)]
+    maximize_on_open: bool,
     tree_width: f32,
     open_files_in_new_window: bool,
     persist_settings: bool,
@@ -745,6 +764,9 @@ impl App {
             quit_after_save: false,
             title: String::new(),
             graphics: String::new(),
+            window: None,
+            #[cfg(windows)]
+            maximize_on_open: false,
             tree_width: settings::DEFAULT_TREE_WIDTH,
             open_files_in_new_window: false,
             persist_settings: false,
@@ -762,6 +784,11 @@ impl App {
     }
 
     fn apply_settings(&mut self, settings: Settings) {
+        self.window = settings.window;
+        #[cfg(windows)]
+        {
+            self.maximize_on_open = self.window.is_some_and(|w| w.maximized);
+        }
         self.tree_width = settings.tree_width.clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH);
         self.open_files_in_new_window = settings.open_files_in_new_window;
         self.search_case_sensitive = settings.search_case_sensitive;
@@ -2112,6 +2139,9 @@ impl App {
                     .inner;
                 match chosen {
                     Some(crate::tree::TreeAction::Select(id)) => tab.select_node(id),
+                    Some(crate::tree::TreeAction::CopyPath(id, attr)) => {
+                        tab.copy_path(&ctx, id, PathHit::Tree(attr))
+                    }
                     Some(crate::tree::TreeAction::OpenEmbedded(node)) => {
                         actions.push(Action::OpenEmbedded { tab: tab.id, node });
                     }
@@ -2134,8 +2164,13 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.background))
             .show(ui, |ui| {
-                tab.editor
-                    .ui(ui, Id::unique(("editor", tab.id)), focus, palette);
+                let document = tab.document.as_deref().filter(|_| current);
+                if let Some((node, hit)) =
+                    tab.editor
+                        .ui(ui, Id::unique(("editor", tab.id)), focus, palette, document)
+                {
+                    tab.copy_path(&ctx, node, PathHit::Source(hit));
+                }
             });
 
         if !actions.is_empty() {
@@ -2165,7 +2200,35 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let scale = ui.ctx().pixels_per_point();
+        #[cfg(target_os = "macos")]
+        let native_state = crate::window::Placement::window_state(frame);
+        self.window = ui.input(|i| {
+            let viewport = i.viewport();
+            #[cfg(target_os = "macos")]
+            let viewport = &{
+                let mut viewport = viewport.clone();
+                if let Some((maximized, minimized)) = native_state {
+                    viewport.maximized = Some(maximized);
+                    viewport.minimized = Some(minimized);
+                }
+                viewport
+            };
+            crate::window::Placement::capture(self.window, viewport, scale, i.viewport_rect())
+        });
+        #[cfg(windows)]
+        if std::mem::take(&mut self.maximize_on_open) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
         self.show(ui, Some(frame));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.persist_settings
+            && let Some(window) = self.window
+        {
+            settings::update(|settings| settings.window = Some(window));
+        }
     }
 }
 
@@ -2321,6 +2384,7 @@ fn native_options(icon: eframe::egui::IconData, attempt: StartupAttempt) -> efra
             .with_min_inner_size([480.0, 320.0])
             .with_icon(icon)
             .with_drag_and_drop(true),
+        centered: true,
         ..Default::default()
     };
     match attempt {
@@ -2415,6 +2479,12 @@ pub fn run(
         }
 
         let options = native_options(icon.clone(), attempt);
+        #[cfg(not(windows))]
+        let options = {
+            let mut options = options;
+            crate::window::configure(&mut options, settings.window);
+            options
+        };
         let result = eframe::run_native(
             APP_TITLE,
             options,
@@ -2454,7 +2524,12 @@ pub fn run(
                 // Applied before the first frame so the window does not flash the default theme.
                 app.theme.apply(&creation.egui_ctx);
                 #[cfg(target_os = "windows")]
-                set_native_titlebar(creation, app.theme.palette());
+                {
+                    set_native_titlebar(creation, app.theme.palette());
+                    if let Err(e) = crate::window::restore(creation, app.window) {
+                        crate::diagnostics::record(&format!("Cannot restore window: {e}"));
+                    }
+                }
                 app.applied_theme = Some(app.theme);
                 app.open_requests = requests.take();
                 for path in &files {

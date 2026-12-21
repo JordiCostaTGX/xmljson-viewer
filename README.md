@@ -158,6 +158,11 @@ SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
 - Several windows: **File › New window**, or right-click a saved tab and
   choose **Move to new window**, to compare documents side by side
   (for example with Win+← / Win+→).
+- The first window opens centered. The last window closed saves its normal
+  size, position and maximized state in `settings.json`. Closing a minimized
+  window keeps its last visible state. On Windows the viewer fits the window
+  to the available work area after monitor or scaling changes. On Wayland the
+  compositor controls placement.
 - Open multiple files through the menu, command-line arguments, or
   drag-and-drop.
 - Open a `.zip` the same way: the viewer counts its text documents and asks
@@ -170,6 +175,12 @@ SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
   and scrolls it into view. Clicking the node's text toggles expansion,
   as does its arrow. Clicking the empty space below the tree selects its
   last row. The tree also supports arrow keys and Enter.
+- Right-click a field in the editor or a node in the tree and choose
+  **Copy Path** for JSONPath (`$.rooms[0]["nightly.price"]`) or XPath
+  (`/Hotels/Hotel[2]/@id`). Array indices start at zero; repeated XML
+  elements start at one. Click the attribute name or value for its path.
+  Namespaced XML uses `name()` tests so no external prefix bindings are
+  needed. Copy Path requires a valid, up-to-date parse.
 - **Expand all** / **Collapse all** (status bar) open every branch of the
   tree, or close everything except the roots and their direct children.
 - Source ranges handle repeated keys, repeated XML names, array indices,

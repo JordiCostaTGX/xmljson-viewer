@@ -9,6 +9,7 @@ pub const DEFAULT_TREE_WIDTH: f32 = 400.0;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub window: Option<crate::window::Placement>,
     pub tree_width: f32,
     pub open_files_in_new_window: bool,
     pub search_case_sensitive: bool,
@@ -25,6 +26,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            window: None,
             tree_width: DEFAULT_TREE_WIDTH,
             open_files_in_new_window: false,
             search_case_sensitive: true,
