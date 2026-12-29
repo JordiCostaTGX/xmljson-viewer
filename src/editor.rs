@@ -81,6 +81,12 @@ impl AtlasState {
     }
 }
 
+pub enum EditorAction {
+    CopyPath(usize, usize),
+    Format,
+    PastedDocument(String),
+}
+
 #[derive(Clone, Copy)]
 enum MenuAction {
     Undo,
@@ -91,6 +97,7 @@ enum MenuAction {
     Paste,
     Delete,
     SelectAll,
+    Format,
     Fold,
     Unfold,
     FoldAll,
@@ -986,8 +993,9 @@ impl Editor {
         }
     }
 
-    fn handle_events(&mut self, ctx: &Context) {
+    fn handle_events(&mut self, ctx: &Context) -> Option<(u64, String)> {
         let events = ctx.input(|input| input.events.clone());
+        let mut pasted_document = None;
         for event in events {
             match event {
                 Event::Text(text) | Event::Ime(ImeEvent::Commit(text))
@@ -1004,7 +1012,14 @@ impl Editor {
                         }
                     }
                 }
-                Event::Paste(text) if self.editable => self.replace(self.selection(), &text),
+                Event::Paste(text) if self.editable => {
+                    let selection = self.selection();
+                    let whole_document = selection.len() == self.len_chars();
+                    self.replace(selection, &text);
+                    if whole_document && !text.is_empty() {
+                        pasted_document = Some((self.version, text));
+                    }
+                }
                 Event::Key {
                     key,
                     pressed: true,
@@ -1014,6 +1029,7 @@ impl Editor {
                 _ => {}
             }
         }
+        pasted_document
     }
 
     fn handle_key(&mut self, key: Key, modifiers: Modifiers) {
@@ -1225,7 +1241,7 @@ impl Editor {
         request_focus: bool,
         palette: &'static Palette,
         document: Option<&Document>,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<EditorAction> {
         let ctx = ui.ctx().clone();
         let atlas = Self::atlas_state(&ctx);
         if !std::ptr::eq(self.palette, palette)
@@ -1241,6 +1257,7 @@ impl Editor {
             ctx.memory_mut(|memory| memory.request_focus(id));
         }
         let focused = ctx.memory(|memory| memory.has_focus(id));
+        let mut pasted_document = None;
         if focused {
             ctx.memory_mut(|memory| {
                 memory.set_focus_lock_filter(
@@ -1253,7 +1270,7 @@ impl Editor {
                     },
                 )
             });
-            self.handle_events(&ctx);
+            pasted_document = self.handle_events(&ctx);
         }
         self.ensure_matches();
         let lines = self.rope.len_lines();
@@ -1273,7 +1290,7 @@ impl Editor {
             area,
             [size.x > area.width(), size.y > area.height()],
         );
-        let copy_path = ScrollArea::both()
+        let menu = ScrollArea::both()
             .id_salt(id)
             .auto_shrink(false)
             .content_margin(egui::Margin::ZERO)
@@ -1541,7 +1558,11 @@ impl Editor {
                 self.context_menu(&response, id)
             });
         self.atlas = Some(Self::atlas_state(&ctx));
-        copy_path.inner
+        menu.inner.or_else(|| {
+            let (version, text) = pasted_document?;
+            // Another edit in the same frame may already have changed the pasted text.
+            (version == self.version).then_some(EditorAction::PastedDocument(text))
+        })
     }
 
     /// Whether a point is on the fold arrow of its line or on the marker of a folded line;
@@ -1582,7 +1603,7 @@ impl Editor {
         }
     }
 
-    fn context_menu(&mut self, response: &egui::Response, id: Id) -> Option<(usize, usize)> {
+    fn context_menu(&mut self, response: &egui::Response, id: Id) -> Option<EditorAction> {
         let ctx = response.ctx.clone();
         let selection = self.selection();
         let selected = !selection.is_empty();
@@ -1666,6 +1687,13 @@ impl Editor {
                 self.len_chars() > 0,
                 MenuAction::SelectAll,
             );
+            item(
+                ui,
+                "Format document",
+                Some((command, Key::I)),
+                editable && self.len_chars() > 0,
+                MenuAction::Format,
+            );
             ui.separator();
             let command_shift = command | Modifiers::SHIFT;
             item(
@@ -1706,10 +1734,15 @@ impl Editor {
                 self.delete(selection);
             }
             MenuAction::Copy => ctx.copy_text(self.selected_text()),
-            MenuAction::CopyPath => return self.context_target,
+            MenuAction::CopyPath => {
+                return self
+                    .context_target
+                    .map(|(node, hit)| EditorAction::CopyPath(node, hit));
+            }
             MenuAction::Paste => ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
             MenuAction::Delete => self.delete(selection),
             MenuAction::SelectAll => self.select_all(),
+            MenuAction::Format => return Some(EditorAction::Format),
             MenuAction::Fold => self.fold(),
             MenuAction::Unfold => self.unfold(),
             MenuAction::FoldAll => self.fold_all(),

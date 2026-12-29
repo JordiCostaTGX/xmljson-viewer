@@ -187,7 +187,12 @@ SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
 - **Options › Theme**: Dark (default), Light, Dracula, Monokai, Nord and
   Solarized Light. Colors are adjusted to keep WCAG contrast for code text,
   and the choice is remembered. On Windows the title bar follows the theme.
-- Two-space formatting and explicit XML/JSON parsing.
+- Two-space formatting via **Edit › Format document**, the editor's right-click
+  menu or `Ctrl+I`, and explicit XML/JSON parsing.
+- **Options › Format on paste** (off by default, remembered between sessions)
+  formats JSON or XML pasted into an empty tab or over the entire document.
+  Partial pastes and invalid documents are left as pasted. If formatting
+  changes the text, `Ctrl+Z` undoes the formatting first, then the paste.
 - Decode selected escaped content, including XML/JSON `auditData` wrappers,
   HTML entities, and escaped JSON strings. With **Options › Decode files on
   open**, every opened file is decoded and structured automatically; the tab
@@ -299,7 +304,7 @@ works. Unlike those actions, document start/end uses Cmd+Home / Cmd+End.
 | Click a gutter arrow or a `…` marker       | Fold / unfold that block                                |
 | Double-click / triple-click in the editor  | Select the word / the line                              |
 | Shift+click in the editor                  | Extend the selection to the click                       |
-| Right-click in the editor                  | Undo, clipboard and folding commands                    |
+| Right-click in the editor                  | Undo, clipboard, **Format document** and folding         |
 | Right-click a JSON string or XML text node | **Open as XML** / **Open as JSON** (embedded documents) |
 | Click a tree row                           | Select its source text and expand or collapse it        |
 | Click a tree row's arrow                   | Expand or collapse it only                              |

@@ -714,6 +714,109 @@ impl HoverSession {
 }
 
 #[test]
+fn context_menu_formats_the_whole_document_after_a_plain_paste() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    let text = r#"{"a":1}"#;
+    screen.frame(&mut app, vec![egui::Event::Paste(text.into())]);
+    app.process_changes(Instant::now() + DEBOUNCE);
+    wait(&mut app, current);
+    assert_eq!(app.tabs[0].editor.text(), text);
+
+    app.tabs[0].editor.select_range(2, 3);
+    let pos = screen.position(&mut app, text);
+    screen.click_at(&mut app, pos, egui::PointerButton::Secondary);
+    screen.click(&mut app, "Format document");
+    wait(&mut app, |app| app.tabs[0].editor.text() != text);
+    assert_eq!(app.tabs[0].editor.text(), "{\n  \"a\": 1\n}");
+    assert!(app.tabs[0].editor.undo());
+    assert_eq!(app.tabs[0].editor.text(), text);
+}
+
+#[test]
+fn format_on_paste_detects_whole_documents_but_leaves_fragments_alone() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    screen.click(&mut app, "Options");
+    screen.click(&mut app, "Format on paste");
+    screen.dismiss_menu(&mut app);
+    let editor = screen
+        .ctx
+        .read_response(Id::unique(("editor", app.tabs[0].id)))
+        .unwrap();
+    screen.click_at(
+        &mut app,
+        editor.rect.center(),
+        egui::PointerButton::Secondary,
+    );
+    screen.click(&mut app, "Paste");
+    screen.frame(&mut app, vec![egui::Event::Paste("[1,2]".into())]);
+    wait(&mut app, |app| app.tabs[0].editor.text().contains('\n'));
+    assert_eq!(app.tabs[0].editor.text(), "[\n  1,\n  2\n]");
+    assert!(app.tabs[0].dirty);
+    assert!(app.tabs[0].editor.undo());
+    assert_eq!(app.tabs[0].editor.text(), "[1,2]");
+
+    app.tabs[0].editor.select_range(1, 2);
+    screen.frame(&mut app, vec![egui::Event::Paste("[3,4]".into())]);
+    app.process_changes(Instant::now() + DEBOUNCE);
+    wait(&mut app, current);
+    assert_eq!(app.tabs[0].editor.text(), "[[3,4],2]");
+
+    app.tabs[0].editor.select_all();
+    screen.frame(&mut app, vec![egui::Event::Paste("<r><a/></r>".into())]);
+    wait(&mut app, |app| app.tabs[0].editor.text().contains('\n'));
+    assert_eq!(app.tabs[0].editor.text(), "<r>\n  <a/>\n</r>");
+    assert!(app.tabs[0].editor.undo());
+    assert!(app.tabs[0].editor.undo());
+    assert_eq!(app.tabs[0].editor.text(), "[[3,4],2]");
+    let now = Instant::now();
+    app.process_changes(now);
+    app.process_changes(now + DEBOUNCE);
+    wait(&mut app, |app| {
+        current(app) || app.tabs[0].parse_error.is_some()
+    });
+    assert!(current(&app), "undo should restore the JSON tree");
+}
+
+#[test]
+fn already_formatted_paste_needs_only_one_undo() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    app.apply_settings(Settings {
+        format_on_paste: true,
+        ..Settings::default()
+    });
+    app.persist_settings = false;
+    screen.frame(&mut app, vec![egui::Event::Paste("<r/>".into())]);
+    wait(&mut app, |app| {
+        app.tabs[0].status.starts_with("Document formatted")
+    });
+    assert!(app.tabs[0].editor.undo());
+    assert_eq!(app.tabs[0].editor.text(), "");
+}
+
+#[test]
+fn format_on_paste_preserves_invalid_text_and_later_edits() {
+    let mut screen = HoverSession::new();
+    let mut app = App::new(None);
+    app.format_on_paste = true;
+    screen.frame(&mut app, vec![egui::Event::Paste("{bad}".into())]);
+    wait(&mut app, |app| {
+        app.tabs[0].status.starts_with("Formatting error")
+    });
+    assert_eq!(app.tabs[0].editor.text(), "{bad}");
+    app.tabs[0].editor.select_all();
+    screen.frame(&mut app, vec![egui::Event::Paste("[1]".into())]);
+    app.tabs[0].editor.replace(1..2, "42");
+    let now = Instant::now();
+    app.process_changes(now);
+    app.process_changes(now + DEBOUNCE);
+    wait(&mut app, current);
+    assert_eq!(app.tabs[0].editor.text(), "[42]");
+}
+
+#[test]
 fn copy_path_targets_the_clicked_field_in_editor_and_tree() {
     let mut screen = HoverSession::new();
     let mut app = App::new(None);
