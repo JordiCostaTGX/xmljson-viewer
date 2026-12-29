@@ -2246,6 +2246,24 @@ impl App {
                         );
                     });
                     ui.separator();
+                } else if current
+                    && let Some(document) = &tab.document
+                    && document.duplicate_xml_attributes > 0
+                {
+                    egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!(
+                                "Duplicate XML attributes: {}",
+                                document.duplicate_xml_attributes
+                            ),
+                        )
+                        .on_hover_text(
+                            "The XML is not well-formed. The tree shows identical attributes \
+                             once, but formatting preserves all copies.",
+                        );
+                    });
+                    ui.separator();
                 }
                 let chosen = ui
                     .add_enabled_ui(current, |ui| {

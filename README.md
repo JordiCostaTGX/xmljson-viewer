@@ -191,8 +191,9 @@ SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
   menu or `Ctrl+I`, and explicit XML/JSON parsing.
 - **Options › Format on paste** (off by default, remembered between sessions)
   formats JSON or XML pasted into an empty tab or over the entire document.
-  Partial pastes and invalid documents are left as pasted. If formatting
-  changes the text, `Ctrl+Z` undoes the formatting first, then the paste.
+  Partial pastes and documents that fail to parse are left as pasted.
+  If formatting changes the text, `Ctrl+Z` undoes the formatting first,
+  then the paste.
 - Decode selected escaped content, including XML/JSON `auditData` wrappers,
   HTML entities, and escaped JSON strings. With **Options › Decode files on
   open**, every opened file is decoded and structured automatically; the tab
@@ -336,9 +337,13 @@ The tree creates rows on demand. Branches with more than **512 children**
 are grouped into expandable blocks. Selection shortcuts open the relevant
 block automatically. Only the first root is expanded on initial load.
 
-XML supports multiple-root fragments and undeclared prefixes; it does not
-validate schemas or resolve custom/external DTD entities. JSON uses
-`serde_json`'s depth limit (128); XML is limited to 512 levels. The safety
+XML supports multiple-root fragments and undeclared prefixes. If an element
+repeats an attribute with the same raw value, the tree shows it once and
+warns about the duplicates. Formatting preserves all copies, so the XML
+is still not well-formed. Conflicting values remain an error.
+
+The viewer does not validate schemas or resolve custom/external DTD entities.
+JSON uses `serde_json`'s depth limit (128); XML is limited to 512 levels. The safety
 limit is two million nodes. Parse errors appear in the status bar and at
 the top of the tree panel; a stale tree is disabled until it matches the
 current text.
