@@ -522,6 +522,19 @@ fn parse_errors_are_kept_for_the_tree_hint_until_the_text_parses() {
 }
 
 #[test]
+fn duplicate_xml_warning_disappears_when_the_duplicate_is_removed() {
+    let mut app = App::new(None);
+    let mut screen = HoverSession::new();
+    let text = r#"<a xmlns="urn:test" xmlns="urn:test"/>"#;
+    load(&mut app, 0, text, Kind::Xml);
+    let warning = "Duplicate XML attributes: 1";
+    screen.position(&mut app, warning);
+    assert_eq!(app.tabs[0].editor.text(), text);
+    load(&mut app, 0, r#"<a xmlns="urn:test"/>"#, Kind::Xml);
+    assert!(find_text(&screen.frame(&mut app, vec![]), warning).is_none());
+}
+
+#[test]
 fn decode_on_open_structures_the_file_without_marking_it_dirty() {
     let path = unique_path("xmljson-decode-on-open").with_extension("json");
     let original = r#"{"auditData":{"data":"{\"request\":{\"id\":1}}"}}"#;

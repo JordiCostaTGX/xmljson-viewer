@@ -1,9 +1,12 @@
 use quick_xml::{
     Reader, Writer,
-    events::{BytesText, Event},
+    events::{
+        BytesStart, BytesText, Event,
+        attributes::{AttrError, Attribute},
+    },
 };
 use serde::Deserialize;
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -123,6 +126,7 @@ impl Node {
 pub struct Document {
     pub nodes: Vec<Node>,
     pub roots: Arc<[usize]>,
+    pub duplicate_xml_attributes: usize,
     default_namespace: bool,
 }
 
@@ -330,6 +334,7 @@ impl Builder {
         Ok(Document {
             nodes: self.nodes,
             roots: self.roots.into(),
+            duplicate_xml_attributes: 0,
             default_namespace: false,
         })
     }
@@ -478,6 +483,33 @@ impl<F: Fn() -> bool> JsonScanner<'_, F> {
     }
 }
 
+#[cold]
+fn read_remaining_xml_attributes(
+    element: &BytesStart<'_>,
+    already_read: usize,
+    mut add: impl FnMut(Attribute<'_>) -> Result<(), String>,
+) -> Result<usize, String> {
+    // quick-xml reports a duplicate before reading its value. Revisit only this
+    // tag, checking full values even for attributes omitted from the preview.
+    let mut seen = HashMap::new();
+    let mut duplicates = 0;
+    for (index, attr) in element.attributes().with_checks(false).enumerate() {
+        let attr = attr.map_err(|e| format!("XML: {e}"))?;
+        if let Some(previous) = seen.insert(attr.key, attr.value.clone()) {
+            if previous != attr.value {
+                let key = std::str::from_utf8(attr.key.into_inner()).map_err(|e| e.to_string())?;
+                return Err(format!(
+                    "XML: duplicated attribute '{key}' has conflicting values"
+                ));
+            }
+            duplicates += 1;
+        } else if index >= already_read {
+            add(attr)?;
+        }
+    }
+    Ok(duplicates)
+}
+
 fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, String> {
     let source = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let base = text.len() - source.len();
@@ -485,6 +517,7 @@ fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, 
     let mut builder = Builder::new();
     let mut stack = Vec::new();
     let mut default_namespace = false;
+    let mut duplicate_xml_attributes = 0;
     loop {
         if cancelled() {
             return Err("Parsing cancelled by a newer edit".into());
@@ -504,8 +537,7 @@ fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, 
                 let mut label = format!("<{}", name);
                 let element_end = label.len() as u32;
                 let mut attributes = Vec::new();
-                for attr in el.attributes() {
-                    let attr = attr.map_err(|e| format!("XML: {e}"))?;
+                let mut add_attribute = |attr: Attribute<'_>| -> Result<(), String> {
                     let key =
                         std::str::from_utf8(attr.key.into_inner()).map_err(|e| e.to_string())?;
                     let value = attr.unescape_value().map_err(|e| format!("XML: {e}"))?;
@@ -524,6 +556,18 @@ fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, 
                             name: name_start..name_end,
                             value: value_start..value_end,
                         });
+                    }
+                    Ok(())
+                };
+                for (index, attr) in el.attributes().enumerate() {
+                    match attr {
+                        Ok(attr) => add_attribute(attr)?,
+                        Err(AttrError::Duplicated(..)) => {
+                            duplicate_xml_attributes +=
+                                read_remaining_xml_attributes(el, index, add_attribute)?;
+                            break;
+                        }
+                        Err(e) => return Err(format!("XML: {e}")),
                     }
                 }
                 label.push('>');
@@ -579,6 +623,7 @@ fn parse_xml(text: Arc<str>, cancelled: &impl Fn() -> bool) -> Result<Document, 
     }
     let mut document = builder.finish(&text)?;
     document.default_namespace = default_namespace;
+    document.duplicate_xml_attributes = duplicate_xml_attributes;
     Ok(document)
 }
 
@@ -951,11 +996,35 @@ mod tests {
     }
 
     #[test]
+    fn identical_xml_attributes_are_shown_once_but_preserved_in_the_source() {
+        let root = r#"<Envelope xmlns="urn:test" xmlns='urn:test' id="1">"#;
+        let item = r#"<Item x="a &amp; b" id="2" x = 'a &amp; b' next="ok" id='2'/>"#;
+        let text = format!("{root}{item}</Envelope>");
+        let doc = parsed(&text, Kind::Xml);
+        assert_eq!(doc.duplicate_xml_attributes, 3);
+        assert_eq!(doc.nodes[0].label, r#"<Envelope xmlns="urn:test" id="1">"#);
+        assert_eq!(doc.nodes[1].label, r#"<Item x="a & b" id="2" next="ok">"#);
+        assert_eq!(&text[doc.nodes[1].range.clone()], item);
+        assert_eq!(
+            format(&text, Kind::Xml).unwrap(),
+            format!("{root}\n  {item}\n</Envelope>")
+        );
+    }
+
+    #[test]
     fn reject_invalid_documents() {
         for text in ["", "{\"a\":}", "[1,]", "{} garbage", r#"{"a":"\q"}"#] {
             assert!(parse(Arc::from(text), Kind::Json, || false).is_err());
         }
-        for text in ["", "<a>", "<a></b>", "<a/>garbage", "<a x=\"1\" x=\"2\"/>"] {
+        for text in [
+            "",
+            "<a>",
+            "<a></b>",
+            "<a/>garbage",
+            r#"<a x="1" x="2"/>"#,
+            r#"<a x="1" x="1" xmlns="one" xmlns="two"/>"#,
+            r#"<a x="1" x="1" broken/>"#,
+        ] {
             assert!(
                 parse(Arc::from(text), Kind::Xml, || false).is_err(),
                 "{text}"
