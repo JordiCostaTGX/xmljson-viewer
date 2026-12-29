@@ -1,6 +1,6 @@
 use crate::{
     document::{self, Document, Kind, PathHit},
-    editor::{Editor, SearchOptions},
+    editor::{Editor, EditorAction, SearchOptions},
     fold::{self, Region},
     settings::{self, Settings},
     theme::Theme,
@@ -343,6 +343,7 @@ struct Tab {
     revision: Arc<AtomicU64>,
     debounce: Option<Instant>,
     kind: Option<Kind>,
+    detect_kind_on_edit: bool,
     path: Option<PathBuf>,
     untitled_name: String,
     dirty: bool,
@@ -368,6 +369,7 @@ impl Tab {
             revision: Arc::new(AtomicU64::new(0)),
             debounce: None,
             kind: None,
+            detect_kind_on_edit: false,
             path: None,
             untitled_name: "Untitled".into(),
             dirty: false,
@@ -405,6 +407,12 @@ impl Tab {
     fn set_kind(&mut self, kind: Kind) {
         self.kind = Some(kind);
         self.editor.set_kind(kind);
+    }
+
+    fn kind_for(&self, text: &str) -> Kind {
+        self.kind
+            .filter(|_| !self.detect_kind_on_edit)
+            .unwrap_or_else(|| Kind::detect(text))
     }
 
     fn tree_current(&self) -> bool {
@@ -704,6 +712,7 @@ pub struct App {
     search_query: String,
     search_options: SearchOptions,
     decode_on_open: bool,
+    format_on_paste: bool,
     replace_visible: bool,
     replace_text: String,
     focus_search: bool,
@@ -777,6 +786,7 @@ impl App {
             search_query: String::new(),
             search_options: SearchOptions::default(),
             decode_on_open: false,
+            format_on_paste: false,
             replace_visible: false,
             replace_text: String::new(),
             focus_search: false,
@@ -819,6 +829,7 @@ impl App {
             whole_word: settings.search_whole_word,
         };
         self.decode_on_open = settings.decode_on_open;
+        self.format_on_paste = settings.format_on_paste;
         self.theme = Theme::from_id(&settings.theme);
         self.check_for_updates = settings.check_for_updates;
         self.skipped_version = settings.skipped_version;
@@ -953,14 +964,25 @@ impl App {
         let tab = &mut self.tabs[index];
         tab.debounce = None;
         let text: Arc<str> = tab.editor.text().into();
-        let kind = explicit.or(tab.kind).unwrap_or_else(|| Kind::detect(&text));
+        let kind = explicit.unwrap_or_else(|| tab.kind_for(&text));
         if explicit.is_some() {
+            tab.detect_kind_on_edit = false;
             tab.revision.fetch_add(1, Ordering::Relaxed);
         }
         tab.set_kind(kind);
         tab.status = "Parsing…".into();
         self.submit(index, Task::Folds(text.clone(), kind));
         self.submit(index, Task::Parse(text, kind));
+    }
+
+    fn format_document(&mut self, text: String) {
+        let tab = &mut self.tabs[self.active];
+        // A paste has already changed the editor, but the frame's change pass runs later.
+        tab.note_changes(Instant::now());
+        let kind = tab.kind_for(&text);
+        tab.set_kind(kind);
+        tab.status = "Formatting in the background…".into();
+        self.submit(self.active, Task::Format(text.into(), kind));
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -1286,10 +1308,11 @@ impl App {
                 }
                 Output::Opened(result) => opened = Some(result),
                 Output::Formatted(Ok(text)) => {
-                    let len = tab.editor.len_chars();
-                    tab.editor.replace(0..len, &text);
-                    tab.editor.select_range(0, 0);
-                    tab.note_changes(Instant::now());
+                    if tab.editor.source() != text.as_str() {
+                        tab.editor.replace(0..tab.editor.len_chars(), &text);
+                        tab.editor.select_range(0, 0);
+                        tab.note_changes(Instant::now());
+                    }
                     tab.status =
                     "Document formatted; mixed XML content is preserved without added whitespace"
                         .into();
@@ -1407,6 +1430,7 @@ impl App {
             }
             return;
         };
+        tab.detect_kind_on_edit = false;
         tab.set_kind(kind);
         tab.editor.set_text(&text);
         tab.seen_version = tab.editor.version();
@@ -1646,14 +1670,7 @@ impl App {
             Action::Previous => self.find(true),
             Action::Select => self.select_at_cursor(false),
             Action::Reveal => self.select_at_cursor(true),
-            Action::Format => {
-                let tab = &mut self.tabs[index];
-                let text: Arc<str> = tab.editor.text().into();
-                let kind = tab.kind.unwrap_or_else(|| Kind::detect(&text));
-                tab.set_kind(kind);
-                tab.status = "Formatting in the background…".into();
-                self.submit(index, Task::Format(text, kind));
-            }
+            Action::Format => self.format_document(self.tabs[index].editor.text()),
             Action::Decode => {
                 let tab = &mut self.tabs[index];
                 let selection = tab.editor.selection();
@@ -1943,6 +1960,15 @@ impl App {
                     if response.changed() && self.persist_settings {
                         let value = self.decode_on_open;
                         settings::update(|settings| settings.decode_on_open = value);
+                    }
+                    let response = mouse_command_help(
+                        ui.checkbox(&mut self.format_on_paste, "Format on paste"),
+                        "Format JSON or XML when pasting into an empty tab or replacing \
+                         the entire document. Use Undo to restore the pasted text.",
+                    );
+                    if response.changed() && self.persist_settings {
+                        let value = self.format_on_paste;
+                        settings::update(|settings| settings.format_on_paste = value);
                     }
                     let theme_menu = ui.menu_button("Theme", |ui| {
                         for theme in Theme::ALL {
@@ -2250,17 +2276,26 @@ impl App {
             ui.data_mut(|data| data.remove::<egui::containers::PanelState>(id));
         }
         let focus = self.dialog.is_none() && std::mem::take(&mut self.focus_editor);
-        egui::CentralPanel::default()
+        let editor_action = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.background))
             .show(ui, |ui| {
                 let document = tab.document.as_deref().filter(|_| current);
-                if let Some((node, hit)) =
-                    tab.editor
-                        .ui(ui, Id::unique(("editor", tab.id)), focus, palette, document)
-                {
-                    tab.copy_path(&ctx, node, PathHit::Source(hit));
-                }
-            });
+                tab.editor
+                    .ui(ui, Id::unique(("editor", tab.id)), focus, palette, document)
+            })
+            .inner;
+        match editor_action {
+            Some(EditorAction::CopyPath(node, hit)) => {
+                tab.copy_path(&ctx, node, PathHit::Source(hit))
+            }
+            Some(EditorAction::Format) => actions.push(Action::Format),
+            Some(EditorAction::PastedDocument(text)) if self.format_on_paste => {
+                // Replacing the whole document can switch XML/JSON, as can undoing that paste.
+                tab.detect_kind_on_edit = true;
+                self.format_document(text);
+            }
+            _ => {}
+        }
 
         if !actions.is_empty() {
             ctx.request_repaint();

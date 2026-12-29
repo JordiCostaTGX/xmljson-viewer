@@ -16,6 +16,7 @@ pub struct Settings {
     pub search_whole_word: bool,
     pub theme: String,
     pub decode_on_open: bool,
+    pub format_on_paste: bool,
     pub check_for_updates: bool,
     /// Unix seconds of the last automatic or manual update check.
     pub last_update_check: u64,
@@ -34,6 +35,7 @@ impl Default for Settings {
             search_whole_word: false,
             theme: "dark".into(),
             decode_on_open: false,
+            format_on_paste: false,
             check_for_updates: true,
             last_update_check: 0,
             latest_version: String::new(),
@@ -111,8 +113,10 @@ mod tests {
         assert_eq!(loaded.tree_width, 512.0);
         assert!(!loaded.open_files_in_new_window);
         assert!(loaded.search_case_sensitive);
+        assert!(!loaded.format_on_paste);
         let changed = Settings {
             open_files_in_new_window: true,
+            format_on_paste: true,
             ..loaded
         };
         save_to(&path, &changed).unwrap();
